@@ -559,15 +559,17 @@ query_history_resolved :: proc(
 		// cache, and an address active in the last hundred blocks used to
 		// pay a walk of each of them on every request. Such a block's
 		// txids come from the per-block cache instead, which is keyed by
-		// block hash. Older blocks use it only when it happens to hold
-		// them: building an entry hashes the whole block, far more than
-		// the one transaction wanted here.
+		// block hash. Older blocks use it when it holds them, and it
+		// comes to hold the ones asked for repeatedly: building an
+		// entry hashes the whole block, far more than the one
+		// transaction wanted here (see block_txs_peek_or_warm).
 		{
 			e: ^Block_Txs
-			if !txid_cacheable(idx, height) {
+			cacheable := txid_cacheable(idx, height)
+			if !cacheable {
 				e = block_txs_get(idx, height) or_return
 			} else {
-				e = block_txs_peek(idx, height)
+				e = block_txs_peek_or_warm(idx, height) or_return
 			}
 			if e != nil {
 				defer block_txs_release(e)
@@ -577,6 +579,19 @@ query_history_resolved :: proc(
 						return out, Corruption.Bad_Record
 					}
 					out[k] = Resolved_History_Entry{entry = entries[k], txid = e.txids[entries[k].txnum]}
+				}
+				// What the walk below would remember, this remembers too:
+				// otherwise the same request comes back here every time,
+				// and the block cache's one lock is taken once per block
+				// of the history by every worker at once.
+				if cacheable {
+					sync.mutex_lock(&idx.txid_cache_mu)
+					for k in i ..< j {
+						if !hits[k] {
+							txid_cache_put_locked(idx, height, entries[k].txnum, out[k].txid)
+						}
+					}
+					sync.mutex_unlock(&idx.txid_cache_mu)
 				}
 				i = j
 				continue
@@ -901,12 +916,15 @@ resolve_txid_at :: proc(idx: ^Index, height: u32, txnum: u32) -> (txid: [32]u8, 
 		if !txid_cacheable(idx, height) {
 			e = block_txs_get(idx, height) or_return
 		} else {
-			e = block_txs_peek(idx, height)
+			e = block_txs_peek_or_warm(idx, height) or_return
 		}
 		if e != nil {
 			defer block_txs_release(e)
 			if int(txnum) >= len(e.txids) {
 				return {}, Corruption.Bad_Record
+			}
+			if txid_cacheable(idx, height) {
+				txid_cache_put(idx, height, txnum, e.txids[txnum])
 			}
 			return e.txids[txnum], nil
 		}

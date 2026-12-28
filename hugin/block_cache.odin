@@ -44,6 +44,9 @@ Block_Txs_Cache :: struct {
 	prev:       map[[32]u8]^Block_Txs,
 	cur_bytes:  int,
 	budget:     int,
+	// Blocks lately asked for and not held, by the first bytes of their
+	// hash: see block_txs_peek_or_warm.
+	missed:     [BLOCK_TXS_MISS_SLOTS]u64,
 	allocator:  runtime.Allocator,
 }
 
@@ -121,6 +124,39 @@ block_txs_peek :: proc(idx: ^Index, height: u32) -> ^Block_Txs {
 		return nil
 	}
 	return block_txs_cache_find(idx.block_txs, idx.chain[height].hash)
+}
+
+BLOCK_TXS_MISS_SLOTS :: 1024
+
+// block_txs_peek_or_warm is for a caller that wants one transaction id of
+// a block in the main body. Walking the block to that transaction is the
+// cheaper way to get one; building the block's entry hashes every
+// transaction in it. But the walk is paid again for every id wanted from
+// that block, and blocks are asked for in runs — a wallet's addresses, a
+// batch of subscriptions: 1,800 clients subscribing to 20 scripts each
+// spent nearly all of a second walking the same blocks again and again.
+// So: the first time a block is missed it is only noted and nil is
+// returned (walk it); a block missed again while still among the last
+// noted gets its entry built.
+block_txs_peek_or_warm :: proc(idx: ^Index, height: u32) -> (e: ^Block_Txs, err: Error) {
+	c := idx.block_txs
+	if c == nil || int(height) >= len(idx.chain) {
+		return nil, nil
+	}
+	hash := idx.chain[height].hash
+	if hit := block_txs_cache_find(c, hash); hit != nil {
+		return hit, nil
+	}
+	tag := u64((^u64le)(raw_data(hash[:8]))^) | 1 // never the empty slot's zero
+	sync.mutex_lock(&c.mu)
+	slot := &c.missed[(tag >> 1) & (BLOCK_TXS_MISS_SLOTS - 1)]
+	again := slot^ == tag
+	slot^ = tag
+	sync.mutex_unlock(&c.mu)
+	if !again {
+		return nil, nil
+	}
+	return block_txs_get(idx, height)
 }
 
 // block_txs_get returns the block's entry, reading and hashing the block

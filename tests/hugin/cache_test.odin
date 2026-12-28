@@ -206,3 +206,82 @@ test_script_to_address_repeats_and_networks :: proc(t: ^testing.T) {
 		testing.expect(t, merr != nil || upper[len(upper) - 1] == first[i][len(upper) - 1])
 	}
 }
+
+// A main-body block asked for once is walked; asked for again it gets its
+// entry, and the ids read off the entry are the ones the walk gives.
+@(test)
+test_block_entry_is_built_on_the_second_miss :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+	sbuf: [22]byte
+	script := bb_script(0x7A, sbuf[:])
+
+	outs: [6]BB_Output
+	for &o in outs {o = {1000, script}}
+	cb0, cb0_id := bb_tx(nil, outs[:], 1)
+	append(&w.tx_raws, cb0)
+	blk0, h0 := bb_block({}, {cb0}, 1)
+	append(&w.blocks, blk0)
+
+	txs := make([dynamic][]byte)
+	ids := make([dynamic][32]u8)
+	defer {delete(txs); delete(ids)}
+	cb1, cb1_id := bb_tx(nil, {{5000, script}}, 2)
+	append(&w.tx_raws, cb1)
+	append(&txs, cb1)
+	append(&ids, cb1_id)
+	for i in 0 ..< 6 {
+		raw, id := bb_tx({{prev = {cb0_id, u32(i)}}}, {{900, script}})
+		append(&w.tx_raws, raw)
+		append(&txs, raw)
+		append(&ids, id)
+	}
+	blk1, prev := bb_block(h0, txs[:], 2)
+	append(&w.blocks, blk1)
+	for i in 0 ..< 4 {
+		prev, _ = world_coinbase(t, &w, prev, script, u32(10 + i))
+	}
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	defer hugin.index_close(idx)
+
+	// By walking, before anything is cached.
+	walked: [7][32]u8
+	for i in 0 ..< 7 {
+		id, err := hugin.resolve_txid_at(idx, 1, u32(i))
+		testing.expect_value(t, err, nil)
+		walked[i] = id
+		testing.expect(t, id == ids[i])
+	}
+	// Those lookups were themselves a first and later misses of block 1,
+	// so its entry now exists.
+	e := hugin.block_txs_peek(idx, 1)
+	testing.expect(t, e != nil, "a block missed repeatedly must have its entry built")
+	if e != nil {
+		testing.expect_value(t, len(e.txids), 7)
+		for i in 0 ..< min(7, len(e.txids)) {
+			testing.expect(t, e.txids[i] == walked[i])
+		}
+		hugin.block_txs_release(e)
+	}
+
+	// A block asked for once has none; asked again, it has.
+	testing.expect(t, hugin.block_txs_peek(idx, 0) == nil)
+	first, ferr := hugin.block_txs_peek_or_warm(idx, 0)
+	testing.expect_value(t, ferr, nil)
+	testing.expect(t, first == nil, "the first miss must not build the entry")
+	second, serr := hugin.block_txs_peek_or_warm(idx, 0)
+	testing.expect_value(t, serr, nil)
+	testing.expect(t, second != nil, "the second miss must build it")
+	if second != nil {
+		testing.expect_value(t, len(second.txids), 1)
+		testing.expect(t, second.txids[0] == cb0_id)
+		hugin.block_txs_release(second)
+	}
+}

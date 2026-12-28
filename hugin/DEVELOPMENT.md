@@ -378,7 +378,7 @@ never change, or every use checks it against the chain.
 
 | cache | key | holds | why it cannot be stale |
 |---|---|---|---|
-| `block_cache.odin` | block hash | txids, tx offsets, merkle levels | keyed by the block's own hash; merkle root verified when built |
+| `block_cache.odin` | block hash | txids, tx offsets, merkle levels | keyed by the block's own hash; merkle root verified when built. Built for tier blocks, for merkle and block pages, and for a main-body block the second time a txid lookup misses it |
 | `addr_summary.odin` | scripthash | confirmed totals, last row counted | valid only while the chain has the block of the last row counted; newer rows are added on use |
 | `txloc_cache.odin` | txid | file, offset, length, height (main body, exact indexes) | carries the block hash; used only while the chain has that block at that height |
 | `prevout_cache.odin` | outpoint | value and script (scripts up to 42 bytes) | a txid commits to its outputs |
