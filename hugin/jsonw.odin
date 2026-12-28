@@ -24,6 +24,11 @@ jw_uint :: proc(b: ^strings.Builder, v: u64) {
 // jw_txid appends a txid as the 64 hex digits it is displayed with
 // (byte-reversed).
 jw_txid :: proc(b: ^strings.Builder, txid: [32]u8) {
-	hb: [64]byte
-	strings.write_string(b, txid_to_hex(txid, hb[:]))
+	// Straight into the builder: no pass through a buffer of its own.
+	txid := txid
+	at := len(b.buf)
+	if non_zero_resize(&b.buf, at + 64) != nil {
+		return
+	}
+	hex_encode_reversed32((^[64]byte)(raw_data(b.buf[at:])), &txid)
 }

@@ -2010,18 +2010,14 @@ e_is_hex_pub :: proc(s: string) -> bool {
 
 @(private = "file")
 e_hex :: proc(b: ^strings.Builder, data: []byte) {
-	// One growth of the buffer, then plain stores: a call per digit made
-	// hex the largest single cost of rendering a transaction.
-	HEXD := "0123456789abcdef"
+	// One growth of the buffer, then hex.odin: a call per digit made hex
+	// the largest single cost of rendering a transaction. The new bytes
+	// are all written, so they need no zeroing first.
 	at := len(b.buf)
-	if resize(&b.buf, at + 2 * len(data)) != nil {
+	if non_zero_resize(&b.buf, at + 2 * len(data)) != nil {
 		return
 	}
-	out := b.buf[at:]
-	#no_bounds_check for by, i in data {
-		out[2 * i] = HEXD[by >> 4]
-		out[2 * i + 1] = HEXD[by & 0xF]
-	}
+	hex_encode(b.buf[at:], data)
 }
 
 @(private = "file")

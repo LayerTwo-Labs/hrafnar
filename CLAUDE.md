@@ -83,6 +83,7 @@ hrafnar/
     prevout_cache.odin      output value and script by outpoint (a txid fixes these for good)
     inline.odin             work budget for requests answered on an I/O thread
     jsonw.odin              direct JSON writers for hot response paths
+    hex.odin                hex encoding, sixteen bytes at a time
     lock.odin               the single-writer lock on an index directory
   cmd/
     hugin/                  CLI

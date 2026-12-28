@@ -333,12 +333,8 @@ txid_from_hex :: proc(s: string) -> (out: [32]u8, ok: bool) {
 
 // txid_to_hex renders internal byte order as display hex.
 txid_to_hex :: proc(txid: [32]u8, buf: []byte) -> string {
-	HEX := "0123456789abcdef"
-	for i in 0 ..< 32 {
-		b := txid[31 - i]
-		buf[i * 2] = HEX[b >> 4]
-		buf[i * 2 + 1] = HEX[b & 0xF]
-	}
+	txid := txid
+	hex_encode_reversed32((^[64]byte)(raw_data(buf[:64])), &txid)
 	return string(buf[:64])
 }
 

@@ -285,3 +285,62 @@ test_block_entry_is_built_on_the_second_miss :: proc(t: ^testing.T) {
 		hugin.block_txs_release(second)
 	}
 }
+
+// The vector hex encoder against the obvious one, at every length around
+// its sixteen-byte step and for every byte value.
+@(test)
+test_hex_encode_matches_scalar :: proc(t: ^testing.T) {
+	DIGITS := "0123456789abcdef"
+	src: [300]u8
+	for &b, i in src {b = u8(i * 197 + 11)}
+	for i in 0 ..< 256 {src[i] = u8(i)} // every byte value, at every lane
+	want: [600]u8
+	got: [600 + 8]u8
+	for n in 0 ..= len(src) {
+		for off in 0 ..< 3 { // unaligned starts
+			if off + n > len(src) {continue}
+			in_bytes := src[off:off + n]
+			for b, i in in_bytes {
+				want[2 * i] = DIGITS[b >> 4]
+				want[2 * i + 1] = DIGITS[b & 0xF]
+			}
+			for &g in got {g = 0xAA}
+			wrote := hugin.hex_encode(got[:2 * n], in_bytes)
+			if wrote != 2 * n || string(got[:2 * n]) != string(want[:2 * n]) {
+				testing.expectf(t, false, "length %d at offset %d: wrote %d, %q, want %q", n, off, wrote, string(got[:2 * n]), string(want[:2 * n]))
+				return
+			}
+			// Nothing past the end is touched.
+			for g in got[2 * n:] {
+				if g != 0xAA {
+					testing.expectf(t, false, "length %d: wrote past the end of the output", n)
+					return
+				}
+			}
+		}
+	}
+	// Too short an output gets nothing.
+	short: [10]u8
+	testing.expect_value(t, hugin.hex_encode(short[:], src[:6]), 0)
+	for g in short {testing.expect_value(t, g, u8(0))}
+
+	// A hash in display order, against the known genesis block hash.
+	genesis := [32]u8{
+		0x6f, 0xe2, 0x8c, 0x0a, 0xb6, 0xf1, 0xb3, 0x72, 0xc1, 0xa6, 0xa2, 0x46, 0xae, 0x63, 0xf7, 0x4f,
+		0x93, 0x1e, 0x83, 0x65, 0xe1, 0x5a, 0x08, 0x9c, 0x68, 0xd6, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	buf: [64]byte
+	testing.expect_value(t, hugin.txid_to_hex(genesis, buf[:]), "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+	for k in 0 ..< 50 {
+		h: [32]u8
+		for &b, i in h {b = u8(k * 31 + i * 17)}
+		s := hugin.txid_to_hex(h, buf[:])
+		for i in 0 ..< 32 {
+			b := h[31 - i]
+			if s[2 * i] != DIGITS[b >> 4] || s[2 * i + 1] != DIGITS[b & 0xF] {
+				testing.expectf(t, false, "reversed hash %d differs at byte %d: %s", k, i, s)
+				return
+			}
+		}
+	}
+}
