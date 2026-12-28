@@ -43,8 +43,7 @@ address_to_script :: proc(
 ) {
 	// bech32 first: unambiguous HRP prefix.
 	hrp := bech32_hrp(network)
-	if len(addr) > len(hrp) + 1 && strings.has_prefix(strings.to_lower(addr, context.temp_allocator), hrp) &&
-	   (addr[len(hrp)] == '1') {
+	if len(addr) > len(hrp) + 1 && ascii_has_prefix_fold(addr, hrp) && (addr[len(hrp)] == '1') {
 		ver, prog, ok := bech32_decode(addr, hrp)
 		if !ok {
 			return nil, Usage_Error.Bad_Address
@@ -228,10 +227,20 @@ bech32_decode :: proc(addr: string, expect_hrp: string) -> (ver: int, prog: []by
 	if has_lower && has_upper {
 		return 0, nil, false
 	}
-	s := strings.to_lower(addr, context.temp_allocator)
+	// Printable ASCII only (checked above), and at most 90 characters by
+	// the format: lowered into a fixed buffer, not a new string.
+	if len(addr) > 90 {
+		return 0, nil, false
+	}
+	lowered: [90]byte
+	for i in 0 ..< len(addr) {
+		c := addr[i]
+		lowered[i] = c + 32 if c >= 'A' && c <= 'Z' else c
+	}
+	s := string(lowered[:len(addr)])
 
 	sep := strings.last_index_byte(s, '1')
-	if sep < 1 || sep + 7 > len(s) || len(s) > 90 {
+	if sep < 1 || sep + 7 > len(s) {
 		return 0, nil, false
 	}
 	hrp := s[:sep]
@@ -352,6 +361,55 @@ hex_val :: proc "contextless" (c: byte) -> int {
 // script_to_address renders a standard scriptPubKey as an address, when
 // one exists for its class.
 script_to_address :: proc(script: []byte, network: Network, allocator := context.allocator) -> (addr: string, ok: bool) {
+	// The few addresses a thread rendered last: a page of one address's
+	// transactions names that address in every one of them, and encoding
+	// it each time was a seventh of the page's cost. An address is a pure
+	// function of script and network, so nothing here can go stale.
+	memo: ^Address_Memo
+	if len(script) > 0 && len(script) <= ADDRESS_MEMO_SCRIPT_MAX {
+		h := u32(network)
+		for b in script[len(script) - min(len(script), 8):] {
+			h = h * 31 + u32(b)
+		}
+		memo = &address_memo[h & (ADDRESS_MEMO_SLOTS - 1)]
+		if int(memo.script_len) == len(script) && memo.network == network && memo.addr_len > 0 &&
+		   string(memo.script[:memo.script_len]) == string(script) {
+			out := make([]byte, int(memo.addr_len), allocator)
+			if out == nil {
+				return "", false
+			}
+			copy(out, memo.addr[:memo.addr_len])
+			return string(out), true
+		}
+	}
+	addr, ok = script_to_address_uncached(script, network, allocator)
+	if ok && memo != nil && len(addr) > 0 && len(addr) <= len(memo.addr) {
+		memo.network = network
+		memo.script_len = u8(len(script))
+		copy(memo.script[:], script)
+		memo.addr_len = u8(len(addr))
+		copy(memo.addr[:], addr)
+	}
+	return
+}
+
+ADDRESS_MEMO_SLOTS :: 64
+ADDRESS_MEMO_SCRIPT_MAX :: 42
+
+@(private = "file")
+Address_Memo :: struct {
+	network:    Network,
+	script_len: u8,
+	addr_len:   u8,
+	script:     [ADDRESS_MEMO_SCRIPT_MAX]u8,
+	addr:       [90]u8,
+}
+
+@(private = "file", thread_local)
+address_memo: [ADDRESS_MEMO_SLOTS]Address_Memo
+
+@(private = "file")
+script_to_address_uncached :: proc(script: []byte, network: Network, allocator := context.allocator) -> (addr: string, ok: bool) {
 	class := script_classify(script)
 	p2pkh_v, p2sh_v := base58_versions(network)
 	#partial switch class {
@@ -479,4 +537,23 @@ bech32_encode :: proc(hrp: string, witver: int, prog: []byte, allocator := conte
 		at += 1
 	}
 	return string(out)
+}
+
+// ascii_has_prefix_fold reports whether s begins with the lowercase ASCII
+// prefix, whatever the case of s.
+@(private = "file")
+ascii_has_prefix_fold :: proc "contextless" (s: string, lower_prefix: string) -> bool {
+	if len(s) < len(lower_prefix) {
+		return false
+	}
+	for i in 0 ..< len(lower_prefix) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if c != lower_prefix[i] {
+			return false
+		}
+	}
+	return true
 }

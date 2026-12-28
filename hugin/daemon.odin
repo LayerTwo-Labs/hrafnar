@@ -722,7 +722,7 @@ daemon_run :: proc(
 				// loop's own use (push notifications read through es_ctx).
 				new_idx := index_slot_get(&slot)
 				if new_idx != idx {
-					index_release(idx)
+					catchup_runner_retire(&cu_runner, idx)
 					idx = new_idx
 					es_ctx.idx = idx
 				} else {

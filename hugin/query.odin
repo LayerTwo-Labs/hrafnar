@@ -47,6 +47,8 @@ Index :: struct {
 	block_txs: ^Block_Txs_Cache,
 	// Per-scripthash confirmed totals (addr_summary.odin), shared likewise.
 	summaries: ^Addr_Summary_Cache,
+	prevouts:  ^Prevout_Cache, // may be nil: then nothing is remembered
+	txlocs:    ^Txloc_Cache, // likewise
 }
 
 TXID_CACHE_GEN_CAP :: 1_000_000
@@ -152,6 +154,14 @@ index_adopt_txid_cache :: proc(new_idx: ^Index, old: ^Index) {
 	}
 	// Summaries check themselves against the chain on every use, so they
 	// too are good for any generation.
+	if old.txlocs != nil && new_idx.txlocs != old.txlocs {
+		txloc_cache_release(new_idx.txlocs)
+		new_idx.txlocs = txloc_cache_retain(old.txlocs)
+	}
+	if old.prevouts != nil && new_idx.prevouts != old.prevouts {
+		prevout_cache_release(new_idx.prevouts)
+		new_idx.prevouts = prevout_cache_retain(old.prevouts)
+	}
 	if old.summaries != nil && new_idx.summaries != old.summaries {
 		addr_summary_cache_release(new_idx.summaries)
 		new_idx.summaries = addr_summary_cache_retain(old.summaries)
@@ -183,6 +193,8 @@ index_open :: proc(
 	idx.txid_cache_prev = make(map[u64][32]u8, allocator)
 	idx.block_txs = block_txs_cache_make(allocator)
 	idx.summaries = addr_summary_cache_make(allocator)
+	idx.prevouts = prevout_cache_make(allocator)
+	idx.txlocs = txloc_cache_make(allocator)
 	idx.refs = 1
 	idx.compact = cfg.compact
 	defer if err != nil {
@@ -288,6 +300,8 @@ index_close :: proc(idx: ^Index) {
 	delete(idx.hash_index)
 	block_txs_cache_release(idx.block_txs)
 	addr_summary_cache_release(idx.summaries)
+	prevout_cache_release(idx.prevouts)
+	txloc_cache_release(idx.txlocs)
 	free(idx, idx.allocator)
 }
 
@@ -856,6 +870,9 @@ txloc_lookup :: proc(idx: ^Index, txid: [32]u8) -> (loc: Txloc_Value, found: boo
 	if idx.compact {
 		return c_txloc_scan(idx.db_txloc, idx.files, idx.file_index, &idx.files_mu, txid)
 	}
+	if cloc, hit := txloc_cache_get(idx.txlocs, idx.chain, txid); hit {
+		return cloc, true, nil
+	}
 	value, vfound, gerr := munin.db_get(idx.db_txloc, txid[:], context.temp_allocator)
 	if gerr != nil {
 		return {}, false, gerr
@@ -863,7 +880,9 @@ txloc_lookup :: proc(idx: ^Index, txid: [32]u8) -> (loc: Txloc_Value, found: boo
 	if !vfound {
 		return {}, false, nil
 	}
-	return txloc_value_decode(value), true, nil
+	loc = txloc_value_decode(value)
+	txloc_cache_put(idx.txlocs, idx.chain, txid, loc)
+	return loc, true, nil
 }
 
 // resolve_txid_at reads the block at a height and walks to the txnum-th

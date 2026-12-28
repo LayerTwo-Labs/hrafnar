@@ -83,6 +83,17 @@ Catchup_Session :: struct {
 	dag_ok:  bool,
 	dag_len: int,
 	dag_tip: [32]u8,
+	// Per blk file, the last record the scans met. Everything up to it is
+	// in the DAG, so the next scan of the file starts there. Means
+	// something only together with the DAG it was collected into.
+	scan_marks: map[u32]Scan_Mark,
+}
+
+// Scan_Mark names a record of a blk file: where its frame starts and which
+// block it held.
+Scan_Mark :: struct {
+	pos:  int,
+	hash: [32]u8,
 }
 
 catchup_session_destroy :: proc(s: ^Catchup_Session) {
@@ -94,6 +105,8 @@ catchup_session_destroy :: proc(s: ^Catchup_Session) {
 		header_dag_destroy(&s.dag)
 		s.dag_ok = false
 	}
+	delete(s.scan_marks)
+	s.scan_marks = nil
 }
 
 Catchup_Report :: struct {
@@ -259,6 +272,15 @@ catchup_run :: proc(
 	defer if !dag_kept {
 		header_dag_destroy(&dag)
 	}
+	// Where the scans left off is worth something only with the DAG those
+	// scans filled.
+	scan_marks: ^map[u32]Scan_Mark
+	if session != nil {
+		scan_marks = &session.scan_marks
+		if !dag_carried {
+			clear(scan_marks)
+		}
+	}
 	if !dag_carried {
 		header_dag_init(&dag, allocator)
 		for &sh in old_chain {
@@ -301,7 +323,7 @@ catchup_run :: proc(
 		if cancelled(cancel) {
 			return Usage_Error.Cancelled
 		}
-		catchup_scan_file(&dag, &f, config_magic(cfg), &scan_seen) or_return
+		catchup_scan_file(&dag, &f, config_magic(cfg), &scan_seen, scan_marks) or_return
 		scanned += 1
 		if time.duration_seconds(time.since(last_report)) >= 5 {
 			last_report = time.now()
@@ -328,7 +350,7 @@ catchup_run :: proc(
 		if cancelled(cancel) {
 			return Usage_Error.Cancelled
 		}
-		catchup_scan_file(&dag, f, config_magic(cfg), &scan_seen) or_return
+		catchup_scan_file(&dag, f, config_magic(cfg), &scan_seen, scan_marks) or_return
 		widened += 1
 	}
 	if widened > 0 {
@@ -1499,6 +1521,7 @@ Catchup_Runner :: struct {
 	reorg:       bool,
 	refreshed:   bool, // a new index generation is in the slot
 	wake:        ^nbio.Event_Loop, // serve loop to wake on news; set and cleared under mu
+	retired:     [dynamic]^Index, // references the serve loop gave up, released on this thread
 	allocator:   runtime.Allocator,
 	thread:      ^thread.Thread,
 }
@@ -1517,6 +1540,7 @@ catchup_runner_start :: proc(
 	r.poll_seconds = max(poll_seconds, 1)
 	r.allocator = allocator
 	r.touched = make(map[[32]u8]struct {}, allocator)
+	r.retired = make([dynamic]^Index, allocator)
 	r.thread = thread.create(catchup_runner_main)
 	r.thread.data = r
 	r.thread.init_context = context
@@ -1532,6 +1556,44 @@ catchup_runner_stop :: proc(r: ^Catchup_Runner) {
 	thread.destroy(r.thread)
 	r.thread = nil
 	delete(r.touched)
+	for idx in r.retired {
+		index_release(idx)
+	}
+	delete(r.retired)
+	r.retired = nil
+}
+
+// catchup_runner_retire takes over a reference to a generation the serve
+// loop has stopped using. Dropping the last reference closes the index —
+// three databases, their caches, the tier — which took the I/O thread up
+// to 30 ms, with every client of that thread waiting. The runner's thread
+// has nothing waiting on it.
+catchup_runner_retire :: proc(r: ^Catchup_Runner, idx: ^Index) {
+	if idx == nil {
+		return
+	}
+	sync.mutex_lock(&r.mu)
+	_, aerr := append(&r.retired, idx)
+	sync.mutex_unlock(&r.mu)
+	if aerr != nil {
+		index_release(idx)
+	}
+}
+
+@(private = "file")
+runner_release_retired :: proc(r: ^Catchup_Runner) {
+	sync.mutex_lock(&r.mu)
+	if len(r.retired) == 0 {
+		sync.mutex_unlock(&r.mu)
+		return
+	}
+	gone := r.retired
+	r.retired = make([dynamic]^Index, r.allocator)
+	sync.mutex_unlock(&r.mu)
+	for idx in gone {
+		index_release(idx)
+	}
+	delete(gone)
 }
 
 // catchup_runner_take reports what the last cycles changed, and clears it.
@@ -1601,16 +1663,67 @@ CATCHUP_SCAN_MARGIN :: 1024
 // older file, so this is paid on every cycle until it arrives.
 CATCHUP_WIDEN_FILES :: 64
 
+// catchup_scan_file adds the headers of a blk file's records to the DAG.
+//
+// With marks (a daemon's session) a file is not read from the top every
+// cycle: the scan resumes at the last record the previous one met. That
+// record is read again on purpose. It was the newest in the file, the one
+// record a node may still have been writing when it was read — its frame
+// on disk, its header not yet — and whatever it was taken for then, it is
+// read as what it is now. A file is only ever appended to; should the
+// record at the mark no longer be the block it was, the file is read from
+// the top.
 @(private = "file")
-catchup_scan_file :: proc(dag: ^Header_Dag, f: ^Blk_File, magic: [4]u8, seen: ^[dynamic]int) -> (err: Error) {
+catchup_scan_file :: proc(
+	dag: ^Header_Dag,
+	f: ^Blk_File,
+	magic: [4]u8,
+	seen: ^[dynamic]int,
+	marks: ^map[u32]Scan_Mark = nil,
+) -> (
+	err: Error,
+) {
 	blkfile_map(f) or_return
 	it: Blk_Record_Iter
 	blk_record_iter_init(&it, f, magic)
+	resumed := false
+	mark: Scan_Mark
+	if marks != nil {
+		if m, have := marks[f.file_no]; have && m.pos > 0 && m.pos + 8 <= len(f.data) && blk_frame_magic_at(f, m.pos, magic) {
+			mark = m
+			it.pos = m.pos
+			resumed = true
+		}
+	}
+	last: Scan_Mark
+	any := false
 	for {
 		rec, ok := blk_record_iter_next(&it)
 		if !ok {break}
 		e := header_entry_from_record(f, rec) or_return
+		if resumed {
+			resumed = false
+			// A different block where the mark's was: a record that was
+			// read half-written — this is it, complete — or a file that
+			// is not the one the mark was taken from. The first is the
+			// common case and costs nothing; telling them apart would
+			// cost more than reading the file again.
+			if e.hash != mark.hash && int(rec.offset) - 8 == mark.pos {
+				it.pos = 0
+				it.err = nil
+				continue
+			}
+		}
 		append(seen, header_dag_add(dag, e))
+		last = Scan_Mark{pos = int(rec.offset) - 8, hash = e.hash}
+		any = true
+	}
+	if marks != nil && it.err == nil {
+		if any {
+			marks[f.file_no] = last
+		} else {
+			delete_key(marks, f.file_no)
+		}
 	}
 	return it.err
 }
@@ -1717,6 +1830,7 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 	session.publish_user = &early
 
 	for !sync.atomic_load(&r.stop) {
+		runner_release_retired(r)
 		due := time.duration_seconds(time.since(last)) >= f64(r.poll_seconds)
 		if !due && !tip_watch_changed(&watch) {
 			// Two stat calls per look: cheap enough to look often. At

@@ -258,7 +258,6 @@ blk_record_iter_init :: proc(it: ^Blk_Record_Iter, f: ^Blk_File, magic: [4]u8) {
 // on error; check it.err afterwards. A truncated final record is treated as
 // end of data (the live tail may be mid-write under an active Core), never
 // an error.
-@(private = "file")
 blk_frame_magic_at :: proc(f: ^Blk_File, pos: int, magic: [4]u8) -> bool {
 	for i in 0 ..< 4 {
 		b := f.data[pos + i]

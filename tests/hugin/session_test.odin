@@ -220,6 +220,31 @@ test_session_cycles_match_fresh_cycles :: proc(t: ^testing.T) {
 		old, _ = world_coinbase(t, &wa, old, script_a, tag)
 	}
 	step(t, &wa, &wb, &session, shs, 12, "a lighter fork grows")
+
+	// The blk file is not the one the session remembers: a new block sits
+	// at its start and every record after it has moved. Where the last
+	// scan stopped there is now another block, so the file has to be read
+	// from the top — or the new block is never seen.
+	tag += 1
+	tip_blk := len(wa.blocks)
+	world_coinbase(t, &wa, hugin.sha256d(wa.blocks[tip_blk - 4][:80]), script_f, tag, HEAVY)
+	newest := wa.blocks[len(wa.blocks) - 1]
+	ordered_remove(&wa.blocks, len(wa.blocks) - 1)
+	inject_at(&wa.blocks, 0, newest)
+	step(t, &wa, &wb, &session, shs, 13, "records moved within the file")
+
+	// A record the node is still writing: its frame is on disk, its bytes
+	// are not yet. Read like that it is no block at all; read again once
+	// complete it must be found, though the scan had already passed it.
+	tag += 1
+	world_coinbase(t, &wa, hugin.sha256d(newest[:80]), script_g, tag, HEAVY)
+	whole := wa.blocks[len(wa.blocks) - 1]
+	blank := make([]byte, len(whole))
+	wa.blocks[len(wa.blocks) - 1] = blank
+	step(t, &wa, &wb, &session, shs, 13, "a record being written")
+	wa.blocks[len(wa.blocks) - 1] = whole
+	delete(blank)
+	step(t, &wa, &wb, &session, shs, 14, "the record complete")
 }
 
 Early_Seen :: struct {

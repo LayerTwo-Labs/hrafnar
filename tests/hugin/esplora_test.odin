@@ -480,6 +480,12 @@ test_esplora_tx_rebuildable :: proc(t: ^testing.T) {
 	defer delete(spend_hex)
 
 	_, _, body := hugin.esplora_handle(&ctx, "GET", fmt.tprintf("/tx/%s", spend_hex), "", context.temp_allocator)
+	// The same page again comes from what the first rendering remembered
+	// (transaction locations, previous outputs, addresses) and must not
+	// differ by a byte.
+	_, _, body_again := hugin.esplora_handle(&ctx, "GET", fmt.tprintf("/tx/%s", spend_hex), "", context.temp_allocator)
+	testing.expect(t, body == body_again, "a transaction rendered twice must render the same")
+	testing.expect(t, strings.contains(body_again, `"prevout":{`), "a spend's inputs must show what they spend")
 	v, jerr := json.parse_string(body, .JSON, false, context.temp_allocator)
 	testing.expect_value(t, jerr, nil)
 	obj, ok := v.(json.Object)

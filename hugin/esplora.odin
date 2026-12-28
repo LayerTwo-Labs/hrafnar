@@ -176,6 +176,16 @@ ea_prevout :: proc(
 	value: u64,
 	ok: bool,
 ) {
+	// A txid fixes its outputs, so a remembered one is right wherever the
+	// transaction is now — mempool, chain, or neither.
+	{
+		held: [PREVOUT_SCRIPT_MAX]u8
+		if n, v, hit := prevout_cache_get(ctx.idx.prevouts, prev_txid, vout, &held); hit {
+			out := make([]byte, n, context.temp_allocator)
+			copy(out, held[:n])
+			return out, v, true
+		}
+	}
 	raw: []byte
 	if ctx.mp != nil {
 		if mtx, mok := ctx.mp.txs[prev_txid]; mok {
@@ -200,6 +210,7 @@ ea_prevout :: proc(
 		o, v, ook := tx_output_iter_next(&oit)
 		if !ook {break}
 		if u32(v) == vout {
+			prevout_cache_put(ctx.idx.prevouts, prev_txid, vout, o.script, o.value)
 			return o.script, o.value, true
 		}
 	}
