@@ -1160,6 +1160,10 @@ E_Pool :: struct {
 	jobs:     [dynamic]E_Job,
 	head:     int,
 	shutdown: bool,
+	// Jobs a worker is executing right now (atomic). An I/O thread reads
+	// it to tell a daemon with one request to answer from a loaded one
+	// (inline.odin).
+	running:  int,
 
 	threads: [dynamic]^thread.Thread,
 	// Set by the daemon: cheap requests are answered on the I/O thread
@@ -1389,7 +1393,7 @@ e_try_inline :: proc(conn: ^E_Conn, line: string) -> bool {
 		return true
 	}
 	actions := make([dynamic]E_Sub_Action, context.temp_allocator)
-	inline_begin()
+	inline_begin(sync.atomic_load(&pool.running) == 0)
 	resp := electrum_handle(&ctx, line, context.temp_allocator, &actions)
 	spent := inline_end()
 	rec.active = false
@@ -1435,7 +1439,13 @@ e_worker_main :: proc(t: ^thread.Thread) {
 	rec.pool = pool
 	context.user_ptr = &rec
 	context.assertion_failure_proc = worker_fault_handler
+	counted := false
 	for {
+		// Here from every way a job ends, a fault's longjmp included.
+		if counted {
+			sync.atomic_sub(&pool.running, 1)
+			counted = false
+		}
 		sync.sema_wait(&pool.sem)
 		sync.mutex_lock(&pool.mu)
 		if pool.head >= len(pool.jobs) {
@@ -1445,6 +1455,8 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			continue
 		}
 		job := pool.jobs[pool.head]
+		sync.atomic_add(&pool.running, 1)
+		counted = true
 		pool.head += 1
 		if pool.head == len(pool.jobs) {
 			clear(&pool.jobs)
@@ -2310,7 +2322,7 @@ h_try_inline :: proc(conn: ^H_Conn, target: string) -> (status: int, ctype: stri
 		index_release(rec.idx)
 		return 500, "text/plain", "internal error", true
 	}
-	inline_begin()
+	inline_begin(sync.atomic_load(&pool.running) == 0)
 	st, ct, body := esplora_handle(&ctx, "GET", path, "", context.temp_allocator)
 	spent := inline_end()
 	rec.active = false
@@ -2565,6 +2577,7 @@ e_shard_main :: proc(t: ^thread.Thread) {
 	msgs := make([dynamic]E_Shard_Msg, srv.allocator)
 	defer delete(msgs)
 	for !sync.atomic_load(&sh.stop) {
+		inline_turn()
 		nbio.tick(200 * time.Millisecond)
 		e_shard_turn(sh, &msgs)
 		free_all(context.temp_allocator)

@@ -344,3 +344,51 @@ test_hex_encode_matches_scalar :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// An I/O thread that has been quiet gives one request a large budget; a
+// busy one, or a second request in the same turn, gets the small one.
+@(test)
+test_inline_budget_is_larger_only_when_idle :: proc(t: ^testing.T) {
+	// Fits the idle budget but not the ordinary one.
+	MID :: hugin.INLINE_BUDGET + 1
+	#assert(MID <= hugin.INLINE_BUDGET_IDLE)
+	attempt :: proc(units: int) -> (spent: bool) {
+		hugin.inline_begin()
+		_ = hugin.inline_charge(units)
+		return hugin.inline_end()
+	}
+
+	// Outside an attempt nothing is charged at all (a worker thread).
+	testing.expect(t, hugin.inline_charge(1 << 30) == nil, "a charge outside an inline attempt must pass")
+
+	// Quiet turns: at most one request each.
+	for _ in 0 ..< hugin.INLINE_IDLE_TURNS {
+		hugin.inline_turn()
+	}
+	testing.expect(t, !attempt(MID), "an idle thread's first request gets the large budget")
+	testing.expect(t, attempt(MID), "a second request in the same turn gets the small budget")
+	testing.expect(t, !attempt(hugin.INLINE_BUDGET), "the small budget itself still fits")
+
+	// That turn brought three requests, so the thread is busy: the small
+	// budget holds until it has been quiet for INLINE_IDLE_TURNS turns.
+	for k in 0 ..< hugin.INLINE_IDLE_TURNS {
+		hugin.inline_turn()
+		testing.expectf(t, attempt(MID), "turn %d after a busy one must still use the small budget", k)
+	}
+	hugin.inline_turn()
+	testing.expect(t, !attempt(MID), "quiet again: the large budget is back")
+
+	// Quiet, but a worker is executing something: the daemon is loaded.
+	hugin.inline_turn()
+	hugin.inline_begin(workers_idle = false)
+	_ = hugin.inline_charge(MID)
+	testing.expect(t, hugin.inline_end(), "with a worker busy the small budget holds")
+
+	// Work that must never run on an I/O thread is refused even when idle.
+	for _ in 0 ..< hugin.INLINE_IDLE_TURNS + 1 {
+		hugin.inline_turn()
+	}
+	hugin.inline_begin()
+	testing.expect(t, hugin.inline_refuse() != nil, "inline_refuse must refuse under the idle budget too")
+	testing.expect(t, hugin.inline_end(), "a refused attempt reports its budget spent")
+}

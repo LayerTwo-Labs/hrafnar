@@ -411,6 +411,18 @@ the next page is `--from <last height + 1>`.
 Address → scripthash derivation must handle P2PKH, P2SH, P2WPKH, P2WSH, and P2TR. Accepting a
 raw scripthash directly is useful for debugging and for scripts that already have one.
 
+### 6.1 Where a request runs
+
+The daemon's I/O threads try each request themselves first (`inline.odin`). The attempt has a
+work budget which the query code charges as it goes; when it runs out the attempt is thrown
+away and the request goes to the worker pool, which is safe because requests change nothing.
+The budget is 128 units (a unit is about one history row) when the thread is busy and 2048
+when it has been quiet for three turns of its event loop, this is the turn's first request
+and no worker is executing a job:
+a lone request gains nothing from a hand-over, while a thread serving many connections must
+not stall them. Calls to the node and building a block's cache entry are refused outright and
+always run on a worker. Subscriptions and compact indexes never take this path.
+
 ---
 
 ## 7. Build order

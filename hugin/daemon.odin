@@ -669,6 +669,7 @@ daemon_run :: proc(
 		if es_active {
 			// The nbio tick serves Electrum connections and paces the
 			// loop; the Unix socket is then polled without blocking.
+			inline_turn()
 			nbio.tick(200 * time.Millisecond)
 		}
 		pfd := posix.pollfd {
