@@ -28,7 +28,14 @@ MERKLE_STORED_FROM :: 4
 Block_Txs :: struct {
 	refs:      int, // atomic: the cache holds one, every user one
 	txids:     [][32]u8,
-	offsets:   []u32, // len(txids)+1: transaction i is payload[offsets[i]:offsets[i+1]]
+	// len(txids)+1: transaction i is payload[offsets[i]:offsets[i+1]].
+	// Filled in when the entry is built by walking the block; an entry
+	// built from stored txids (txid_store.odin) has not read the block at
+	// all, and gets them the first time something asks where a
+	// transaction is (block_txs_offsets). Read only through that.
+	offsets:     []u32,
+	has_offsets: bool, // atomic
+	offsets_mu:  sync.Mutex,
 	upper:     [][32]u8, // merkle levels MERKLE_STORED_FROM.., concatenated, root last
 	bytes:     int,
 	allocator: runtime.Allocator,
@@ -176,17 +183,6 @@ block_txs_get :: proc(idx: ^Index, height: u32) -> (e: ^Block_Txs, err: Error) {
 	// Reading and hashing a whole block is a worker's job.
 	inline_refuse() or_return
 
-	fi, fok := idx.file_index[hdr.file_no]
-	if !fok {
-		return nil, Corruption.Truncated
-	}
-	f := &idx.files[fi]
-	index_map_file(idx, f) or_return
-	scratch := make([dynamic]byte, context.temp_allocator)
-	block := blk_payload_bytes(f, hdr.offset, hdr.length, &scratch) or_return
-
-	it: Tx_Iter
-	tx_iter_init(&it, block) or_return
 	allocator := idx.allocator
 	e = new(Block_Txs, allocator)
 	e.allocator = allocator
@@ -195,23 +191,55 @@ block_txs_get :: proc(idx: ^Index, height: u32) -> (e: ^Block_Txs, err: Error) {
 		block_txs_release(e)
 		e = nil
 	}
-	e.txids = make([][32]u8, it.count, allocator)
-	e.offsets = make([]u32, it.count + 1, allocator)
-	n := 0
-	for {
-		tx, ok := tx_iter_next(&it)
-		if !ok {break}
-		e.txids[n] = tx.txid
-		e.offsets[n] = tx.offset
-		n += 1
+
+	// With the txids on disk the block is not read at all here: the
+	// hashing, nearly all of the cost, is skipped, and so is the walk
+	// that finds where each transaction starts, until something asks.
+	// The merkle root below is checked either way, so stored txids are
+	// held to the header exactly as computed ones are.
+	stored := false
+	if count, has := txid_store_count(idx.txids, height, hdr.hash); has {
+		e.txids = make([][32]u8, count, allocator)
+		stored = txid_store_block(idx.txids, height, hdr.hash, e.txids)
+		if !stored {
+			delete(e.txids, allocator)
+			e.txids = nil
+		}
 	}
-	if it.err != nil {
-		return e, it.err
+	if !stored {
+		fi, fok := idx.file_index[hdr.file_no]
+		if !fok {
+			return e, Corruption.Truncated
+		}
+		f := &idx.files[fi]
+		index_map_file(idx, f) or_return
+		scratch := make([dynamic]byte, context.temp_allocator)
+		block := blk_payload_bytes(f, hdr.offset, hdr.length, &scratch) or_return
+
+		it: Tx_Iter
+		tx_iter_init(&it, block) or_return
+		e.txids = make([][32]u8, it.count, allocator)
+		e.offsets = make([]u32, it.count + 1, allocator)
+		n := 0
+		for {
+			tx, ok := tx_iter_next(&it)
+			if !ok {break}
+			e.txids[n] = tx.txid
+			e.offsets[n] = tx.offset
+			n += 1
+		}
+		if it.err != nil {
+			return e, it.err
+		}
+		if n != it.count {
+			return e, Corruption.Bad_Transaction
+		}
+		e.offsets[n] = u32(it.pos)
+		e.has_offsets = true
 	}
-	if n != it.count {
+	if len(e.txids) == 0 {
 		return e, Corruption.Bad_Transaction
 	}
-	e.offsets[n] = u32(it.pos)
 
 	// The merkle tree, level by level; levels from MERKLE_STORED_FROM up
 	// are kept. Bitcoin pairs an odd level's last node with itself.
@@ -236,7 +264,8 @@ block_txs_get :: proc(idx: ^Index, height: u32) -> (e: ^Block_Txs, err: Error) {
 	}
 	e.upper = make([][32]u8, len(upper), allocator)
 	copy(e.upper, upper[:])
-	e.bytes = size_of(Block_Txs) + 32 * len(e.txids) + 4 * len(e.offsets) + 32 * len(e.upper)
+	// The offsets are counted whether or not they are there yet.
+	e.bytes = size_of(Block_Txs) + 32 * len(e.txids) + 4 * (len(e.txids) + 1) + 32 * len(e.upper)
 
 	if idx.block_txs != nil {
 		c := idx.block_txs
@@ -259,9 +288,64 @@ block_txs_get :: proc(idx: ^Index, height: u32) -> (e: ^Block_Txs, err: Error) {
 	return e, nil
 }
 
+// block_txs_offsets returns where each transaction of the block starts,
+// walking the block for them (without hashing anything) if this entry
+// was built from stored txids and nothing has asked before.
+block_txs_offsets :: proc(idx: ^Index, height: u32, e: ^Block_Txs) -> (offsets: []u32, err: Error) {
+	if sync.atomic_load(&e.has_offsets) {
+		return e.offsets, nil
+	}
+	inline_refuse() or_return
+	if int(height) >= len(idx.chain) {
+		return nil, Corruption.Bad_Record
+	}
+	sync.mutex_lock(&e.offsets_mu)
+	defer sync.mutex_unlock(&e.offsets_mu)
+	if sync.atomic_load(&e.has_offsets) {
+		return e.offsets, nil
+	}
+	hdr := &idx.chain[height]
+	fi, fok := idx.file_index[hdr.file_no]
+	if !fok {
+		return nil, Corruption.Truncated
+	}
+	f := &idx.files[fi]
+	index_map_file(idx, f) or_return
+	scratch := make([dynamic]byte, context.temp_allocator)
+	block := blk_payload_bytes(f, hdr.offset, hdr.length, &scratch) or_return
+	it: Tx_Iter
+	tx_iter_init(&it, block) or_return
+	it.skip_txid = true
+	if it.count != len(e.txids) {
+		return nil, Corruption.Bad_Transaction
+	}
+	offs := make([]u32, it.count + 1, e.allocator)
+	n := 0
+	for {
+		tx, ok := tx_iter_next(&it)
+		if !ok {break}
+		offs[n] = tx.offset
+		n += 1
+	}
+	if it.err != nil || n != it.count {
+		delete(offs, e.allocator)
+		if it.err != nil {
+			return nil, it.err
+		}
+		return nil, Corruption.Bad_Transaction
+	}
+	offs[n] = u32(it.pos)
+	e.offsets = offs
+	sync.atomic_store(&e.has_offsets, true)
+	return offs, nil
+}
+
 // block_txs_position finds which transaction of the block starts at the
 // given offset within the block payload.
 block_txs_position :: proc(e: ^Block_Txs, offset: u32) -> (pos: int, found: bool) {
+	if !sync.atomic_load(&e.has_offsets) {
+		return 0, false // not walked yet: the caller looks the txid up instead
+	}
 	lo, hi := 0, len(e.txids)
 	for lo < hi {
 		mid := (lo + hi) / 2
@@ -287,7 +371,8 @@ block_txs_raw :: proc(idx: ^Index, height: u32, e: ^Block_Txs, txnum: int, buf: 
 	}
 	f := &idx.files[fi]
 	index_map_file(idx, f) or_return
-	start, end := e.offsets[txnum], e.offsets[txnum + 1]
+	offsets := block_txs_offsets(idx, height, e) or_return
+	start, end := offsets[txnum], offsets[txnum + 1]
 	if end < start || end > hdr.length {
 		return nil, Corruption.Bad_Record
 	}

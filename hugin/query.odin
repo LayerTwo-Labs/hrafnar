@@ -49,6 +49,9 @@ Index :: struct {
 	summaries: ^Addr_Summary_Cache,
 	prevouts:  ^Prevout_Cache, // may be nil: then nothing is remembered
 	txlocs:    ^Txloc_Cache, // likewise
+	// Every block's txids, on disk (txid_store.odin); nil when this index
+	// has none.
+	txids: ^Txid_Store,
 	// Verified main-body histories of a compact index
 	// (compact_history.odin); nil on an exact one.
 	compact_histories: ^Compact_History_Cache,
@@ -203,6 +206,13 @@ index_open :: proc(
 	if cfg.compact {
 		idx.compact_histories = compact_history_cache_make(allocator)
 	}
+	// A store that is damaged beyond its header is not a reason to refuse
+	// to serve: without it every lookup reads the block, as before.
+	if ts, terr := txid_store_open(cfg.index_dir, false, allocator); terr == nil {
+		idx.txids = ts
+	} else {
+		log.errorf("hugin: txid store unusable (%v); serving without it", terr)
+	}
 	idx.prevouts = prevout_cache_make(allocator)
 	idx.txlocs = txloc_cache_make(allocator)
 	idx.refs = 1
@@ -311,6 +321,7 @@ index_close :: proc(idx: ^Index) {
 	block_txs_cache_release(idx.block_txs)
 	addr_summary_cache_release(idx.summaries)
 	compact_history_cache_release(idx.compact_histories)
+	txid_store_close(idx.txids)
 	prevout_cache_release(idx.prevouts)
 	txloc_cache_release(idx.txlocs)
 	free(idx, idx.allocator)
@@ -574,6 +585,34 @@ query_history_resolved :: proc(
 		// comes to hold the ones asked for repeatedly: building an
 		// entry hashes the whole block, far more than the one
 		// transaction wanted here (see block_txs_peek_or_warm).
+		// The store answers for a block of the main body without touching
+		// the block at all.
+		if idx.txids != nil && txid_cacheable(idx, height) {
+			if cerr := inline_charge(INLINE_COST_LOOKUP); cerr != nil {
+				return out, cerr
+			}
+			hash := idx.chain[height].hash
+			all := true
+			for k in i ..< j {
+				if hits[k] {continue}
+				id, ok := txid_store_get(idx.txids, height, hash, entries[k].txnum)
+				if !ok {
+					all = false
+					break
+				}
+				out[k] = Resolved_History_Entry{entry = entries[k], txid = id}
+				hits[k] = true
+			}
+			if all {
+				sync.mutex_lock(&idx.txid_cache_mu)
+				for k in i ..< j {
+					txid_cache_put_locked(idx, height, entries[k].txnum, out[k].txid)
+				}
+				sync.mutex_unlock(&idx.txid_cache_mu)
+				i = j
+				continue
+			}
+		}
 		{
 			e: ^Block_Txs
 			cacheable := txid_cacheable(idx, height)
@@ -942,6 +981,12 @@ resolve_txid_at :: proc(idx: ^Index, height: u32, txnum: u32) -> (txid: [32]u8, 
 	if int(height) >= len(idx.chain) {
 		return {}, Corruption.Bad_Record
 	}
+	if idx.txids != nil && txid_cacheable(idx, height) {
+		if id, ok := txid_store_get(idx.txids, height, idx.chain[height].hash, txnum); ok {
+			txid_cache_put(idx, height, txnum, id)
+			return id, nil
+		}
+	}
 	{
 		// See query_history_resolved for when the per-block cache is used.
 		e: ^Block_Txs
@@ -1016,10 +1061,28 @@ query_merkle :: proc(
 	if int(height) >= len(idx.chain) {
 		return 0, 0, nil, false, Corruption.Bad_Record
 	}
-	// The block's txids and merkle levels are worked out once and checked
-	// against the header's merkle root then (block_cache.odin); a proof is
-	// read off them.
-	e, eerr := block_txs_get(idx, height)
+	// From the block's cached entry when there is one; else from the
+	// stored txids and merkle nodes, which reads no block and costs a
+	// few tens of microseconds (txid_store.odin); else by building the
+	// entry. A block asked about a second time gets its entry built, so
+	// proofs for a busy block come from memory.
+	e: ^Block_Txs
+	if idx.txids != nil {
+		e = block_txs_peek_or_warm(idx, height) or_return
+	}
+	if e == nil && idx.txids != nil {
+		inline_charge(INLINE_COST_BLOCK_WALK) or_return
+		hdr := &idx.chain[height]
+		mroot: [32]u8
+		copy(mroot[:], hdr.raw[36:68])
+		if p, br, ok := txid_store_proof(idx.txids, height, hdr.hash, mroot, txid, allocator); ok {
+			return height, p, br, true, nil
+		}
+	}
+	eerr: Error
+	if e == nil {
+		e, eerr = block_txs_get(idx, height)
+	}
 	if eerr != nil {
 		return 0, 0, nil, false, eerr
 	}

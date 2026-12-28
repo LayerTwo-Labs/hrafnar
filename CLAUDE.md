@@ -91,6 +91,7 @@ hrafnar/
     compact_history.odin    a compact index's verified per-scripthash history, likewise
     txloc_cache.odin        main-body transaction locations by txid, self-validating likewise
     prevout_cache.odin      output value and script by outpoint (a txid fixes these for good)
+    txid_store.odin         every main-body block's txids on disk, with merkle nodes; self-validating
     inline.odin             work budget for requests answered on an I/O thread
     jsonw.odin              direct JSON writers for hot response paths
     hex.odin                hex encoding, sixteen bytes at a time

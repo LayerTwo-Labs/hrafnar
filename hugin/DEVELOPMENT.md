@@ -370,6 +370,40 @@ recorded height. If it is not, a crash interrupted a reorg — treat it as a reo
 height and unwind before doing anything else. Height alone is insufficient; this is the whole
 reason the checkpoint stores a hash.
 
+### 5.4.1 The txid store
+
+`txids.dat` and `txids.idx` in the index directory hold the txids of every block in the main
+body (`txid_store.odin`; off with `txids = off`). Rows name a transaction by position, so
+without this a txid means walking the block and a merkle proof means hashing all of it.
+
+```
+txids.idx   16-byte header ("HRTXIDX\0", version u32le, zero)
+            then one 24-byte record per height, at 16 + 24 * height:
+              offset u64le | count u32le | first 8 bytes of the block hash | crc32c u32le
+            crc over (height u32le, the first 20 bytes). count 0 = not stored.
+txids.dat   16-byte header ("HRTXDAT\0", version u32le, zero)
+            then one record per block, in any order:
+              groups of up to 64 txids, each followed by
+                crc32c(block hash, group number u32le, the group's bytes)
+              if more than one group: the merkle tree's level-6 node above each group,
+                followed by crc32c(block hash, 0xFFFFFFFF, those nodes)
+```
+
+Records prove themselves and nobody invalidates them. A reader passes the hash of the block its
+chain has at the height; a record written for another block does not match and counts as not
+stored. A group that fails its checksum is reported at error level and not used. A proof built
+from a record is compared with the header's merkle root, and a block entry built from stored
+txids has its root checked as one built from the block does. Every reader falls back to the
+block file, so a missing or damaged store costs time, never an answer; an index built before
+the store existed simply has none.
+
+Written in two places. Phase 1 of the bulk build writes each block's record from the worker
+that parsed it (workers claim their span of `txids.dat` with an atomic add); writing a record
+works out the merkle tree, so the build takes its merkle-root check from there instead of
+doing it twice. Both files are synced at the end of the phase. Promotion writes the records of
+the blocks it moves into the main body, from their txloc rows (ordered by offset, which is
+transaction order), and syncs. A block still in the recent tier is never stored.
+
 ### 5.5 Caches on the serving path
 
 All are owned by an `Index`, reference-counted, and handed from one generation to the

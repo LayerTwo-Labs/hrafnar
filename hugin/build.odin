@@ -39,6 +39,7 @@ Build :: struct {
 	err_mu:          sync.Mutex,
 	p1_scatter_budget: int, // per worker, per keyspace (see p1_plan)
 	failed:          bool, // atomic: some task has failed; the rest should not start
+	txids:           ^Txid_Store, // nil when cfg.txids_off
 	files_done:      int, // atomic progress counters
 	txs_done:        u64,
 	p2_done:         int,
@@ -388,6 +389,11 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 	if cfg.compact {
 		final_gb = gb * 3 / 10
 	}
+	if !cfg.txids_off {
+		// 32 bytes per transaction: a little over 5% of the datadir on
+		// Bitcoin mainnet.
+		final_gb += gb * 6 / 100
+	}
 	raise_open_file_limit()
 	log.infof(
 		"hugin: mapped %d blk files (%d GB); expect up to ~%d GB of work-dir scratch at peak and ~%d GB of final index%s",
@@ -565,6 +571,12 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 	// --- phase 1: parse and scatter --------------------------------------
 	build_status_set("phase 1: parsing and scattering blocks")
 	phase1_start := time.now()
+	// Phase 1 computes every txid; the store keeps them (txid_store.odin).
+	// Whatever an interrupted build left is not worth trusting.
+	txid_store_remove(cfg.index_dir)
+	if !cfg.txids_off {
+		b.txids = txid_store_open(cfg.index_dir, true, allocator) or_return
+	}
 	workers1: int
 	workers1, b.p1_scatter_budget = p1_plan(cfg, workers)
 	pool1: thread.Pool
@@ -591,6 +603,12 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 	thread.pool_destroy(&pool1)
 	if b.first_err != nil {
 		return b.first_err
+	}
+	if b.txids != nil {
+		txid_store_sync(b.txids) or_return
+		dir_sync(cfg.index_dir) or_return
+		txid_store_close(b.txids)
+		b.txids = nil
 	}
 	log.infof(
 		"hugin: phase 1 done in %v: %d files, %d txs",
@@ -731,6 +749,7 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 
 @(private = "file")
 build_teardown :: proc(b: ^Build) {
+	if b.txids != nil {txid_store_close(b.txids)}
 	if b.db_history != nil {munin.db_close(b.db_history)}
 	if b.db_txloc != nil {munin.db_close(b.db_txloc)}
 	if b.db_spends != nil {munin.db_close(b.db_spends)}
@@ -843,9 +862,12 @@ p1_run :: proc(b: ^Build, file_index: int) -> (err: Error) {
 	// on plain datadirs.
 	deobf := make([dynamic]byte)
 	defer delete(deobf)
+	block_txids := make([dynamic][32]u8)
+	defer delete(block_txids)
 
 	for height in heights {
 		h := &b.chain[height]
+		clear(&block_txids)
 		block, berr := blk_payload_bytes(f, h.offset, h.length, &deobf)
 		if berr != nil {
 			log.errorf("hugin: block at height %d extends past %s", height, f.path)
@@ -854,12 +876,18 @@ p1_run :: proc(b: ^Build, file_index: int) -> (err: Error) {
 
 		it: Tx_Iter
 		tx_iter_init(&it, block) or_return
-		it.verify_merkle = true
+		// The block is held to its header's merkle root either by the
+		// walk or, when the txids are being stored, by the store: writing
+		// a record works the same tree out, so it is not done twice.
+		it.verify_merkle = b.txids == nil
 		for {
 			tx, ok := tx_iter_next(&it)
 			if !ok {break}
 			txnum := u32(it.index - 1)
 			txs += 1
+			if b.txids != nil {
+				append(&block_txids, tx.txid)
+			}
 
 			// txloc row: absolute offset of the tx within the blk file.
 			txloc_row_encode(
@@ -900,6 +928,14 @@ p1_run :: proc(b: ^Build, file_index: int) -> (err: Error) {
 		if it.err != nil {
 			log.errorf("hugin: bad transaction data at height %d in %s: %v", height, f.path, it.err)
 			return it.err
+		}
+		if b.txids != nil {
+			mroot: [32]u8
+			copy(mroot[:], h.raw[36:68])
+			if perr := txid_store_put(b.txids, height, h.hash, block_txids[:], &mroot); perr != nil {
+				log.errorf("hugin: block at height %d in %s: %v", height, f.path, perr)
+				return perr
+			}
 		}
 	}
 

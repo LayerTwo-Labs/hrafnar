@@ -243,6 +243,9 @@ test_block_entry_is_built_on_the_second_miss :: proc(t: ^testing.T) {
 		prev, _ = world_coinbase(t, &w, prev, script, u32(10 + i))
 	}
 	world_flush(t, &w)
+	// Without the txid store, which answers these lookups before the
+	// block cache is asked: this is the path of an index that has none.
+	w.cfg.txids_off = true
 	testing.expect_value(t, hugin.build_index(w.cfg), nil)
 	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
 

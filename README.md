@@ -520,13 +520,15 @@ the other two's.
 
 | | hrafnar | hrafnar, compact | hematite | electrs |
 |---|---:|---:|---:|---:|
-| wall time | 0.97 s | 0.94 s | 0.96 s | 52.9 s |
+| wall time | 0.97 s | 0.92 s | 0.96 s | 52.9 s |
 | CPU time | 5.1 s | 4.7 s | 4.5 s | 85 s |
-| peak memory | 1,456 MB | 1,527 MB | 870 MB | 5,343 MB |
-| index on disk | 584 MB | 293 MB | 638 MB | 1,618 MB |
+| peak memory | 1,464 MB | 1,518 MB | 870 MB | 5,343 MB |
+| index on disk | 674 MB | 383 MB | 638 MB | 1,618 MB |
 
 hrafnar's figure is the `index` command; the others' is the time from start until the
 server answers with the tip. hrafnar and hematite are medians of 3 runs, electrs one run.
+90 MB of each hrafnar index is the stored transaction ids (`txids = off` leaves them
+out); writing them does not change the build time.
 
 **Requests per second**, 32 connections, caches warm, median of five one-second runs:
 
@@ -559,14 +561,13 @@ hematite's and electrs's transaction pages are about 15% larger than hrafnar's f
 same transactions, so those rows are not byte for byte the same work.
 
 The merkle-proof rows differ most because hrafnar keeps a block's txids and the upper
-levels of its merkle tree in memory once the block has been asked for, checked against
-the header's merkle root when built; a proof is then a lookup and a few hashes. On this
-chain every block fits in that cache, so the rows show the cached case only. The first
-proof for a block has to read and hash the whole block: 0.78 ms here (blocks of about
-2,000 transactions and 480 KB), against hematite's 0.30 ms for any proof, first or
-not. On a long chain the cache (256 MB) holds a small share of the blocks, so proofs
-for old transactions are mostly first proofs, and for those hrafnar is the slower of
-the two. The answers are the
+levels of its merkle tree in memory once the block has been asked about twice, checked
+against the header's merkle root when built; a proof is then a lookup and a few
+hashes. Those rows are that case: 2,000 transactions asked about over and over. The
+first proof for a block comes from the txids and merkle nodes stored on disk instead,
+without reading the block, and takes about 60 µs here against hematite's 300 µs for
+any proof, first or not. (Before the txids were stored it took 780 µs: the whole block
+had to be read and hashed.) The answers are the
 same: the 2,000 proofs of the request set, fetched from all three servers over both
 REST and Electrum, were identical in height, position and branch, and each folds to
 the merkle root Bitcoin Core reports for its block.
@@ -678,6 +679,7 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;memory_budget = 16000                ; MB the bulk build may use (default: 2/3 of available memory)
 ;magic = eca5b114                     ; network magic override, for eCash test networks only
 ;compact = on                         ; ~3x smaller index, slow first query per address
+;txids = off                          ; do not store transaction ids (saves 32 bytes per transaction)
 ;rpc = 127.0.0.1:8332                 ; bitcoind RPC for mempool tracking
 ;rpc_cookie = ~/.bitcoin/.cookie      ; default: derived from datadir
 ;rpc_user = u                         ; alternative to the cookie
@@ -703,6 +705,18 @@ the worker count — at worst it runs single-threaded and warns; it never refuse
 build. `memory_budget` (MB) overrides the default of two thirds of `MemAvailable`;
 cgroup limits are honoured.
 Worth knowing: a large `dbcache` in bitcoind is memory the build cannot have.
+
+**Stored transaction ids** (on by default; `txids = off` to leave them out): every
+block's txids are kept in `txids.dat`, 32 bytes per transaction — about 15% on top of
+an exact index in the regtest benchmark, and by arithmetic around 40 GB for Bitcoin
+mainnet's 1.2 billion transactions (not yet measured there). With them, a merkle proof
+or a history lookup for a block that is not in memory costs tens of microseconds and
+reads no block; without them it reads the block and, for a proof, hashes all of it.
+An index built before this existed keeps working as it is: blocks indexed from then on
+are stored, older ones are read as before, and only a rebuild stores them all. Every
+record is checksummed and tied to its block's hash, and a proof built from it is
+compared with the header's merkle root, so a damaged store is noticed, reported, and
+bypassed rather than believed.
 
 **Disk space:** the initial build spills sort scratch — up to ~0.75x the datadir size at
 peak, freed as the build progresses — and the final index is ~0.7x the datadir. Budget
@@ -842,6 +856,10 @@ A new block is served as soon as it is in the recent tier and its log; the chain
 (`headers.dat`, `CHECKPOINT`) is synced to disk after that, in the same order as
 always. The daemon's indexing thread keeps the recent tier and the header DAG in memory
 between blocks, so a block costs the work for that block and not a re-read of the chain.
+
+Every block's transaction ids are stored on disk beside the index (`txids.dat`), with
+one merkle node per 64 of them, so naming the transactions of an old block or proving
+one of them does not mean reading and hashing the block.
 
 Serving leans on a handful of caches, all shared from one index generation to the next
 and none able to serve a stale answer: per-block transaction ids, offsets and merkle

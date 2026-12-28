@@ -109,6 +109,7 @@ main :: proc() {
 	file_rpc_url, file_rpc_cookie, file_rpc_user, file_rpc_pass: string
 	file_electrum_bind, file_electrum_banner: string
 	file_mempool := -1
+	file_txids := -1
 	file_electrum := -1
 	file_electrum_max_history := -1
 	file_compact := -1
@@ -142,6 +143,7 @@ main :: proc() {
 		if fc.electrum_bind != "" {file_electrum_bind = strings.clone(fc.electrum_bind)}
 		if fc.electrum_banner != "" {file_electrum_banner = strings.clone(fc.electrum_banner)}
 		file_mempool = fc.mempool
+		file_txids = fc.txids
 		file_electrum = fc.electrum
 		file_electrum_max_history = fc.electrum_max_history
 		file_compact = fc.compact
@@ -204,6 +206,7 @@ main :: proc() {
 	cfg.rpc_user = file_rpc_user
 	cfg.rpc_pass = file_rpc_pass
 	cfg.mempool_off = file_mempool == 0
+	cfg.txids_off = file_txids == 0
 	// Electrum serving is on by default (localhost:50001); the config can
 	// switch it off with `electrum = off`.
 	cfg.electrum = file_electrum != 0

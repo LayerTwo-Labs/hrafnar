@@ -76,6 +76,15 @@ network = mainnet
 ; changing it later means rebuilding the index.
 ;compact = on
 
+; Stored transaction ids. By default every block's txids are kept in
+; txids.dat (32 bytes per transaction; around 40 GB for Bitcoin mainnet by
+; arithmetic), so that merkle proofs and history lookups for blocks not in
+; memory read no block. Off: nothing more is written (what is already
+; there is still used), and those requests read the block instead — and
+; hash all of it, for a proof. Can be changed at any time; only a rebuild
+; stores the blocks indexed while it was off.
+;txids = off
+
 ; --- mempool (unconfirmed transactions) --------------------------------
 ; The daemon tracks bitcoind's mempool over JSON-RPC so balances include
 ; pending transactions. Auth uses the datadir's .cookie automatically;

@@ -169,6 +169,11 @@ Config :: struct {
 	rpc_user:    string,
 	rpc_pass:    string,
 	mempool_off: bool, // disable the mempool tier entirely
+	// Do not write the txid store (txid_store.odin): saves 32 bytes per
+	// transaction on disk; merkle proofs and history lookups for blocks
+	// outside the cache then read and hash the block. One that exists is
+	// still read.
+	txids_off:   bool,
 	electrum:        bool, // serve the Electrum protocol
 	electrum_bind:   string, // default 127.0.0.1:50001
 	electrum_banner: string, // server.banner text, default "hrafnar <version>"

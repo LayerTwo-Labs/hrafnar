@@ -15,6 +15,7 @@ import "core:log"
 import "core:nbio"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -1242,6 +1243,56 @@ output_of_raw_tx :: proc(raw: []byte, vout: u32) -> (sh: [32]u8, amount: u64, er
 // with opportunistic compaction after.
 
 @(private = "file")
+// promote_txids writes the txid-store records of the tier's blocks at or
+// below cutoff. A block's txloc rows hold its txids, and their offsets
+// give the order the transactions come in.
+promote_txids :: proc(cfg: Config, rt: ^Recent_Tier, cutoff: u32, t_rows: []byte) -> (err: Error) {
+	Row :: struct {
+		height: u32,
+		offset: u32,
+		txid:   [32]u8,
+	}
+	rows := make([]Row, len(t_rows) / TXLOC_ROW_SIZE, context.temp_allocator)
+	for &r, i in rows {
+		row := t_rows[i * TXLOC_ROW_SIZE:(i + 1) * TXLOC_ROW_SIZE]
+		v := txloc_value_decode(row[TXLOC_KEY_LEN:])
+		r.height = v.height
+		r.offset = v.offset
+		copy(r.txid[:], row[0:32])
+	}
+	slice.sort_by(rows, proc(a, b: Row) -> bool {
+		return a.height < b.height || (a.height == b.height && a.offset < b.offset)
+	})
+
+	store := txid_store_open(cfg.index_dir, true, context.temp_allocator) or_return
+	defer txid_store_close(store)
+	ids := make([dynamic][32]u8, context.temp_allocator)
+	at := 0
+	for blk in rt.blocks {
+		if blk.height > cutoff {
+			break
+		}
+		for at < len(rows) && rows[at].height < blk.height {
+			at += 1
+		}
+		clear(&ids)
+		for at < len(rows) && rows[at].height == blk.height {
+			append(&ids, rows[at].txid)
+			at += 1
+		}
+		if len(ids) != blk.n_txloc {
+			// Not what the tier says the block holds: leave the height
+			// unstored rather than store something unchecked.
+			log.warnf("hugin: txid store: height %d has %d txloc rows, expected %d; not stored", blk.height, len(ids), blk.n_txloc)
+			continue
+		}
+		txid_store_put(store, blk.height, blk.hash, ids[:]) or_return
+	}
+	txid_store_sync(store) or_return
+	return dir_sync(cfg.index_dir)
+}
+
+@(private = "file")
 promote_below :: proc(
 	cfg: Config,
 	rt: ^Recent_Tier,
@@ -1271,6 +1322,11 @@ promote_below :: proc(
 	t_rows := make([dynamic]byte, context.temp_allocator)
 	s_rows := make([dynamic]byte, context.temp_allocator)
 	recent_collect_below(rt, cutoff, &h_rows, &t_rows, &s_rows) or_return
+
+	// These blocks are final now: keep their txids (txid_store.odin).
+	if !cfg.txids_off {
+		promote_txids(cfg, rt, cutoff, t_rows[:]) or_return
+	}
 
 	log.infof("hugin: promotion: ingesting history keyspace (%d rows)", len(h_rows) / HISTORY_ROW_SIZE)
 	promote_keyspace(cfg, db_history, h_rows[:], HISTORY_ROW_SIZE, HISTORY_KEY_LEN, .History) or_return

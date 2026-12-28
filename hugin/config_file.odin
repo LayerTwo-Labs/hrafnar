@@ -41,6 +41,7 @@ File_Config :: struct {
 	rpc_user:    string,
 	rpc_pass:    string,
 	mempool:     int, // -1 unset, 0 off, 1 on
+	txids:       int, // likewise
 	electrum:    int, // -1 unset, 0 off, 1 on
 	electrum_bind:   string,
 	electrum_banner: string,
@@ -109,6 +110,7 @@ config_file_load :: proc(
 	fc.promote_batch = -1
 	fc.memory_budget = -1
 	fc.mempool = -1
+	fc.txids = -1
 	fc.electrum = -1
 	fc.electrum_max_history = -1
 	fc.compact = -1
@@ -193,6 +195,15 @@ config_file_load :: proc(
 				fc.mempool = 1
 			case "false", "off", "0", "no":
 				fc.mempool = 0
+			case:
+				return fc, Usage_Error.Bad_Config
+			}
+		case "txids":
+			switch value {
+			case "true", "on", "1", "yes":
+				fc.txids = 1
+			case "false", "off", "0", "no":
+				fc.txids = 0
 			case:
 				return fc, Usage_Error.Bad_Config
 			}
