@@ -4,10 +4,10 @@
 # version tag (v*) builds all three targets and attaches tarballs to a
 # GitHub release.
 #
-# Odin toolchain: pin ODIN_VERSION below and bump deliberately. dev-2026-08
-# is a HARD minimum, not a preference — the ARM CRC32C intrinsics and the
-# current runtime.default_temp_allocator_init signature both landed in it,
-# so older compilers fail to build rather than degrade.
+# Odin toolchain: pin ODIN_VERSION below and bump deliberately. dev-2026-11
+# is the oldest release known to build this code; dev-2026-08 crashes in
+# LLVM code generation on it, and anything older lacks the ARM CRC32C
+# intrinsics and the current runtime.default_temp_allocator_init signature.
 #
 # The release's archives are fetched by name pattern, not by a URL built
 # from the tag: the file names do not always end in the tag alone

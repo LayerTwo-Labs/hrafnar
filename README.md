@@ -16,25 +16,30 @@ include unconfirmed activity) and relaying broadcasts and fee estimates. Interna
 (*thought*) is the indexer, **`munin/`** (*memory*) is the embedded sorted-key storage
 engine underneath.
 
-Sync speed is the design goal — a full index of the chain in about an hour on a modern
-multicore machine with NVMe — never at the cost of correctness: everything on disk is
-checksummed, every store is crash-safe, and nothing becomes immutable until it is past
-the reorg horizon.
+Three design goals, in this order. **Correctness**: the index is trusted for balances,
+so everything on disk is checksummed, every store is crash-safe, and nothing becomes
+immutable until it is past the reorg horizon. **Sync speed**: a full index of the chain
+in about an hour on a modern multicore machine with NVMe. **Serving performance**:
+requests answered in tens of microseconds and a new block in front of every subscriber
+within tens of milliseconds (see [Benchmarks](#benchmarks)). Speed never buys back
+correctness.
 
 ## Building from source
 
 The only requirement is the [Odin compiler](https://odin-lang.org/docs/install/),
-**`dev-2026-08` or newer**. That is a hard minimum, not a preference: the hardware
-CRC32C path uses ARM intrinsics added in `dev-2026-08`, and the temporary-allocator
-API changed in the same release, so older compilers fail to build rather than
-silently degrade. Releases and CI build with `dev-2026-12a`, the current release. There is nothing else to install — no package manager, no build
-system. The repository plus Odin's core library are the entire dependency graph.
+**`dev-2026-12a`**, the current release, which is what releases and CI build with.
+`dev-2026-11` also builds and passes the tests (checked on macOS arm64). Older releases
+are not supported: `dev-2026-08` crashes while compiling this code on Linux, and
+anything before it lacks the ARM CRC32C intrinsics and the temporary-allocator API the
+code uses, so it fails to build rather than silently degrade. There is nothing else to
+install — no package manager, no build system. The repository plus Odin's core library
+are the entire dependency graph.
 
 **macOS:**
 
 ```sh
 brew install odin
-odin version          # must report dev-2026-08 or newer
+odin version          # must report dev-2026-11 or newer
 ```
 
 **Linux (amd64 or arm64)** — Odin ships official tarballs per release:
@@ -506,6 +511,8 @@ with the server, so the rows near 140,000 requests/second show the ceiling of th
 arrangement rather than of any server. Runs vary by several percent — a difference
 under 10% is noise — and the block-arrival figures vary by more. All three were run
 with their defaults; hrafnar with an exact index, 4 I/O threads and 5 query workers.
+hrafnar's request rows were measured again after its latest changes, a few hours after
+the other two's.
 
 **Building the index:**
 
@@ -523,23 +530,23 @@ server answers with the tip. hrafnar and hematite are medians of 3 runs, electrs
 
 | request | hrafnar | hematite | electrs |
 |---|---:|---:|---:|
-| REST transaction | 132,400 | 135,500 | 128,100 |
-| REST merkle proof | 137,600 | 16,600 | 6,400 |
-| REST address | 129,000 | 140,400 | 132,300 |
-| REST address transactions | 111,900 | 98,100 | 57,200 |
-| REST address UTXOs | 128,700 | 138,500 | 132,900 |
-| REST busy address (28,745 history entries) | 129,200 | 142,100 | 132,900 |
-| REST busy address, transactions page | 51,500 | 20,900 | 23,100 |
-| REST busy address, UTXOs (7 MB response) | 551 | refused ¹ | refused ¹ |
-| REST block transactions page | 69,800 | 50,700 | 20,800 |
-| REST tip height | 144,300 | 145,500 | 140,700 |
-| Electrum transaction | 142,400 | 140,600 | 111,800 |
-| Electrum merkle proof | 140,800 | 16,900 | 6,300 |
-| Electrum balance | 142,700 | 145,400 | 109,700 |
-| Electrum history | 141,200 | 141,700 | 107,600 |
-| Electrum history, ~290 entries | 73,300 | 78,400 | 27,200 |
-| Electrum unspent, ~290 entries | 69,100 | 38,900 | 17,100 |
-| Electrum balance, busy script | 143,900 | 144,600 | 111,200 |
+| REST transaction | 139,600 | 135,500 | 128,100 |
+| REST merkle proof | 139,600 | 16,600 | 6,400 |
+| REST address | 139,200 | 140,400 | 132,300 |
+| REST address transactions | 121,900 | 98,100 | 57,200 |
+| REST address UTXOs | 138,900 | 138,500 | 132,900 |
+| REST busy address (28,745 history entries) | 140,100 | 142,100 | 132,900 |
+| REST busy address, transactions page | 51,900 | 20,900 | 23,100 |
+| REST busy address, UTXOs (7 MB response) | 679 | refused ¹ | refused ¹ |
+| REST block transactions page | 75,300 | 50,700 | 20,800 |
+| REST tip height | 140,400 | 145,500 | 140,700 |
+| Electrum transaction | 139,300 | 140,600 | 111,800 |
+| Electrum merkle proof | 139,300 | 16,900 | 6,300 |
+| Electrum balance | 141,700 | 145,400 | 109,700 |
+| Electrum history | 135,400 | 141,700 | 107,600 |
+| Electrum history, ~290 entries | 74,600 | 78,400 | 27,200 |
+| Electrum unspent, ~290 entries | 68,600 | 38,900 | 17,100 |
+| Electrum balance, busy script | 140,300 | 144,600 | 111,200 |
 
 ¹ hematite and electrs refuse address listings above 500 entries by default; hrafnar
 returns all 28,745 outputs.
@@ -562,28 +569,27 @@ queue this is what a single request costs:
 
 | request | hrafnar | hematite | electrs |
 |---|---:|---:|---:|
-| REST transaction | 26 µs / 54 µs | 29 µs / 45 µs | 43 µs / 62 µs |
+| REST transaction | 24 µs / 48 µs | 29 µs / 45 µs | 43 µs / 62 µs |
 | REST merkle proof | 26 µs / 50 µs | 287 µs / 308 µs | 1.4 ms / 1.5 ms |
-| REST address | 26 µs / 50 µs | 24 µs / 37 µs | 34 µs / 50 µs |
-| REST address transactions | 61 µs / 98 µs | 45 µs / 80 µs | 112 µs / 218 µs |
-| REST address UTXOs | 29 µs / 53 µs | 26 µs / 40 µs | 36 µs / 52 µs |
-| REST busy address (28,745 history entries) | 24 µs / 50 µs | 23 µs / 36 µs | 32 µs / 47 µs |
-| REST busy address, transactions page | 87 µs / 122 µs | 106 µs / 126 µs | 361 µs / 389 µs |
-| REST busy address, UTXOs (7 MB response) | 11.5 ms / 12.0 ms | refused | refused |
-| REST block transactions page | 91 µs / 127 µs | 80 µs / 100 µs | 441 µs / 516 µs |
-| REST tip height | 20 µs / 44 µs | 22 µs / 34 µs | 23 µs / 36 µs |
+| REST address | 26 µs / 52 µs | 24 µs / 37 µs | 34 µs / 50 µs |
+| REST address transactions | 39 µs / 67 µs | 45 µs / 80 µs | 112 µs / 218 µs |
+| REST address UTXOs | 27 µs / 51 µs | 26 µs / 40 µs | 36 µs / 52 µs |
+| REST busy address (28,745 history entries) | 24 µs / 49 µs | 23 µs / 36 µs | 32 µs / 47 µs |
+| REST busy address, transactions page | 60 µs / 87 µs | 106 µs / 126 µs | 361 µs / 389 µs |
+| REST busy address, UTXOs (7 MB response) | 10.3 ms / 10.6 ms | refused | refused |
+| REST block transactions page | 66 µs / 97 µs | 80 µs / 100 µs | 441 µs / 516 µs |
+| REST tip height | 22 µs / 50 µs | 22 µs / 34 µs | 23 µs / 36 µs |
 | Electrum transaction | 22 µs / 47 µs | 25 µs / 39 µs | 28 µs / 45 µs |
-| Electrum merkle proof | 27 µs / 52 µs | 289 µs / 317 µs | 1.4 ms / 1.4 ms |
+| Electrum merkle proof | 27 µs / 53 µs | 289 µs / 317 µs | 1.4 ms / 1.4 ms |
 | Electrum balance | 24 µs / 47 µs | 22 µs / 35 µs | 33 µs / 49 µs |
-| Electrum history | 26 µs / 52 µs | 23 µs / 36 µs | 35 µs / 50 µs |
-| Electrum history, ~290 entries | 83 µs / 113 µs | 58 µs / 77 µs | 287 µs / 327 µs |
-| Electrum unspent, ~290 entries | 95 µs / 130 µs | 104 µs / 124 µs | 339 µs / 386 µs |
+| Electrum history | 25 µs / 49 µs | 23 µs / 36 µs | 35 µs / 50 µs |
+| Electrum history, ~290 entries | 55 µs / 80 µs | 58 µs / 77 µs | 287 µs / 327 µs |
+| Electrum unspent, ~290 entries | 68 µs / 98 µs | 104 µs / 124 µs | 339 µs / 386 µs |
 | Electrum balance, busy script | 23 µs / 50 µs | 22 µs / 34 µs | 29 µs / 50 µs |
 
-hrafnar answers the simplest requests on the thread that read them and hands anything
-heavier to a worker. That handoff is visible here: on the mid-weight rows (history of
-a few hundred entries, pages of transactions) a lone request waits a few tens of
-microseconds for a worker to wake, where under load the same rows are level or ahead.
+hrafnar answers a request on the thread that read it when that thread has nothing
+else waiting and no worker is busy, and hands anything but the simplest to a worker
+otherwise. A lone request therefore skips the two thread wake-ups a hand-over costs.
 
 <details>
 <summary>Time per request at 32 connections</summary>
@@ -596,23 +602,23 @@ the 99th percentile is the figure that says something the table above does not.
 
 | request | hrafnar | hematite | electrs |
 |---|---:|---:|---:|
-| REST transaction | 241 µs / 312 µs | 234 µs / 305 µs | 246 µs / 453 µs |
-| REST merkle proof | 231 µs / 310 µs | 994 µs / 6.3 ms | 4.8 ms / 9.4 ms |
-| REST address | 249 µs / 312 µs | 225 µs / 303 µs | 237 µs / 376 µs |
-| REST address transactions | 261 µs / 884 µs | 300 µs / 785 µs | 551 µs / 1.1 ms |
-| REST address UTXOs | 247 µs / 312 µs | 228 µs / 300 µs | 236 µs / 392 µs |
-| REST busy address (28,745 history entries) | 246 µs / 302 µs | 222 µs / 296 µs | 237 µs / 368 µs |
-| REST busy address, transactions page | 586 µs / 1.3 ms | 959 µs / 5.0 ms | 1.4 ms / 2.5 ms |
-| REST busy address, UTXOs (7 MB response) | 58.2 ms / 63.8 ms | refused | refused |
-| REST block transactions page | 446 µs / 716 µs | 670 µs / 1.6 ms | 1.5 ms / 2.9 ms |
-| REST tip height | 219 µs / 295 µs | 216 µs / 296 µs | 224 µs / 321 µs |
-| Electrum transaction | 222 µs / 300 µs | 225 µs / 298 µs | 284 µs / 348 µs |
-| Electrum merkle proof | 225 µs / 311 µs | 1.6 ms / 6.6 ms | 2.0 ms / 127.7 ms |
-| Electrum balance | 221 µs / 309 µs | 217 µs / 296 µs | 290 µs / 359 µs |
-| Electrum history | 224 µs / 312 µs | 223 µs / 300 µs | 295 µs / 364 µs |
-| Electrum history, ~290 entries | 434 µs / 694 µs | 404 µs / 952 µs | 368 µs / 3.0 ms |
-| Electrum unspent, ~290 entries | 458 µs / 722 µs | 838 µs / 3.4 ms | 478 µs / 50.2 ms |
-| Electrum balance, busy script | 220 µs / 303 µs | 218 µs / 297 µs | 285 µs / 353 µs |
+| REST transaction | 226 µs / 312 µs | 234 µs / 305 µs | 246 µs / 453 µs |
+| REST merkle proof | 226 µs / 312 µs | 994 µs / 6.3 ms | 4.8 ms / 9.4 ms |
+| REST address | 228 µs / 310 µs | 225 µs / 303 µs | 237 µs / 376 µs |
+| REST address transactions | 252 µs / 652 µs | 300 µs / 785 µs | 551 µs / 1.1 ms |
+| REST address UTXOs | 227 µs / 334 µs | 228 µs / 300 µs | 236 µs / 392 µs |
+| REST busy address (28,745 history entries) | 226 µs / 310 µs | 222 µs / 296 µs | 237 µs / 368 µs |
+| REST busy address, transactions page | 580 µs / 1.3 ms | 959 µs / 5.0 ms | 1.4 ms / 2.5 ms |
+| REST busy address, UTXOs (7 MB response) | 47.0 ms / 53.1 ms | refused | refused |
+| REST block transactions page | 396 µs / 849 µs | 670 µs / 1.6 ms | 1.5 ms / 2.9 ms |
+| REST tip height | 226 µs / 299 µs | 216 µs / 296 µs | 224 µs / 321 µs |
+| Electrum transaction | 228 µs / 291 µs | 225 µs / 298 µs | 284 µs / 348 µs |
+| Electrum merkle proof | 227 µs / 307 µs | 1.6 ms / 6.6 ms | 2.0 ms / 127.7 ms |
+| Electrum balance | 224 µs / 299 µs | 217 µs / 296 µs | 290 µs / 359 µs |
+| Electrum history | 235 µs / 301 µs | 223 µs / 300 µs | 295 µs / 364 µs |
+| Electrum history, ~290 entries | 424 µs / 720 µs | 404 µs / 952 µs | 368 µs / 3.0 ms |
+| Electrum unspent, ~290 entries | 465 µs / 756 µs | 838 µs / 3.4 ms | 478 µs / 50.2 ms |
+| Electrum balance, busy script | 226 µs / 290 µs | 218 µs / 297 µs | 285 µs / 353 µs |
 
 </details>
 
@@ -805,7 +811,10 @@ default half the cores) — including the status recomputed for each subscribed 
 when a block arrives. Requests are read and responses written by a few I/O threads
 (`io_threads`), each with its own share of the connections; a request that turns out to
 be cheap is answered right there, and anything that exceeds a small work budget is
-handed to the pool, so one slow request never holds up an I/O thread's other clients. Index generations are reference-counted, so a request
+handed to the pool, so one slow request never holds up an I/O thread's other clients.
+A thread with nothing else waiting, while no worker is busy, allows a request more —
+up to a page of transactions — since handing over a lone request only adds two thread
+wake-ups. Index generations are reference-counted, so a request
 that started before a new block finishes against the index it began with, and the swap is
 atomic. A fault inside a request handler aborts *that request* — the client gets an
 error and the daemon keeps serving.
@@ -847,7 +856,11 @@ cheaper CPU work only makes the threads wait on disk sooner. Measured build time
 unchanged. (Plain, unobfuscated datadirs skip the copy entirely and read zero-copy from
 the mmap, so none of this applies to them.)
 
-The startup log names the path taken for each, so a slow machine is never a mystery:
+Responses are mostly hex — transaction ids, scripts, raw transactions — and that is
+encoded sixteen bytes at a time with vector operations every supported CPU has, so it
+needs no runtime choice. It takes 6-7% off a transaction-heavy request.
+
+The startup log names the path taken for each of the three, so a slow machine is never a mystery:
 `sha256 path: hardware (SHA extensions); crc32c path: hardware (CRC32C instruction)`.
 
 Full design documentation: [`munin/DEVELOPMENT.md`](munin/DEVELOPMENT.md),

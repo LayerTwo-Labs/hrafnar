@@ -12,9 +12,18 @@ Two Odin packages in one repository:
 Named for Odin's ravens: *Huginn* (thought) goes out and looks at the world, *Muninn* (memory)
 holds what it found.
 
-**The design goal for Hugin is sync speed.** Target: a full index of the chain in well under an
-hour on a 16-core machine with NVMe. Where a design decision trades clarity for sync time, sync
-time usually wins — but never at the cost of correctness (see below).
+**Hugin has three design goals, in this order:**
+
+1. **Correctness.** The index is trusted for balances; a wrong answer is worse than a slow
+   one or none. See the correctness posture below. Neither of the other two is ever bought
+   with it.
+2. **Sync speed.** Target: a full index of the chain in well under an hour on a 16-core
+   machine with NVMe.
+3. **Serving performance.** Low time per request, throughput under many connections, and a
+   new block reaching every subscriber quickly. The README's benchmark section is the
+   yardstick; a change to a serving path is measured against it before it lands.
+
+Where a design decision trades clarity for sync time or serving speed, speed usually wins.
 
 ---
 
@@ -99,7 +108,7 @@ with generated keys, and it stays that way.
 
 ## Odin conventions
 
-Target Odin `dev-2026-08` or newer (hard minimum: ARM CRC32C intrinsics and the current `default_temp_allocator_init` signature both landed there). Note `core:os` is the redesigned package: file handles are
+Target Odin `dev-2026-12a` (what CI and releases build with); `dev-2026-11` also builds and passes the tests. Older releases are unsupported: `dev-2026-08` crashes in code generation on Linux, and anything before it lacks the ARM CRC32C intrinsics and the current `default_temp_allocator_init` signature. Note `core:os` is the redesigned package: file handles are
 `^os.File`, errors are `os.Error` (check `err != nil`, not `ERROR_NONE`), and allocating
 procedures take an explicit allocator.
 
