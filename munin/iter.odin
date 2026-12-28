@@ -214,7 +214,15 @@ iter_next :: proc(it: ^Iter) -> Error {
 		return Usage_Error.Iterator_Misuse
 	}
 	b := &it.backends[it.cur]
-	backend_next(b) or_return
+	if nerr := backend_next(b); nerr != nil {
+		// A source that failed mid-scan leaves no trustworthy position.
+		// Returning the error alone left the iterator "valid" on the old
+		// entry, so a caller that loops on iter_valid would spin on it or
+		// treat a truncated scan as complete.
+		it.err = nerr
+		it.valid = false
+		return nerr
+	}
 	if backend_valid(b) {
 		heap_sift_down(it, 0)
 	} else {

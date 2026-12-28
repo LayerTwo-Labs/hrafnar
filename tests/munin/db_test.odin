@@ -317,3 +317,57 @@ test_db_multi_generation :: proc(t: ^testing.T) {
 	verify_db(t, db2, all)
 	munin.db_close(db2)
 }
+
+// A read-only open must not touch the directory. A run that is written but
+// not yet committed belongs to the handle that wrote it; to a second handle
+// it looks exactly like an orphan. Deleting it lost the data AND left the
+// writer to commit a manifest naming a missing file — both silently, since
+// runs are opened lazily.
+@(test)
+test_read_only_open_leaves_uncommitted_runs :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "munin_ro_*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {os.remove_all(dir); delete(dir)}
+	dbdir := fmt.aprintf("%s/db", dir)
+	defer delete(dbdir)
+
+	keys := gen_db_keys(2000, {3, 7})
+	defer {
+		for k in keys {delete(k)}
+		delete(keys)
+	}
+
+	writer, err := munin.db_create(dbdir, TEST_CFG)
+	testing.expect_value(t, err, nil)
+	if err != nil {return}
+	defer munin.db_close(writer)
+	ingest_all(t, writer, keys) // finished, pending commit
+
+	// A stale-looking tmp manifest must survive too.
+	tmp_path := fmt.aprintf("%s/MANIFEST.tmp", dbdir)
+	defer delete(tmp_path)
+	testing.expect_value(t, os.write_entire_file(tmp_path, []byte{1, 2, 3}), nil)
+
+	reader, oerr := munin.db_open(dbdir, context.allocator, true)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	// The reader sees the committed generation only: nothing yet.
+	_, found, gerr := munin.db_get(reader, keys[0])
+	testing.expect_value(t, gerr, nil)
+	testing.expect(t, !found, "an uncommitted key must not be visible to a reader")
+	munin.db_close(reader)
+
+	_, terr := os.stat(tmp_path, context.temp_allocator)
+	testing.expect(t, terr == nil, "read-only open removed MANIFEST.tmp")
+	testing.expect_value(t, os.remove(tmp_path), nil)
+
+	// The writer's commit must still find its files.
+	testing.expect_value(t, munin.db_commit(writer), nil)
+	verify_db(t, writer, keys)
+
+	check, cerr := munin.db_open(dbdir)
+	testing.expect_value(t, cerr, nil)
+	if cerr != nil {return}
+	verify_db(t, check, keys)
+	munin.db_close(check)
+}

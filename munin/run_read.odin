@@ -37,6 +37,16 @@ Run :: struct {
 // run_ensure_open opens the file and verifies the footer on first use.
 // Caller holds load_mu. Opening thousands of runs eagerly at db_open costs
 // tens of seconds on slow disks; queries touch a handful.
+// range_in_file: does a block of `length` payload bytes plus its trailer,
+// starting at `offset`, lie inside a file of `size` bytes?
+@(private)
+range_in_file :: proc(offset, length, size: u64) -> bool {
+	if length > size || BLOCK_TRAILER_SIZE > size - length {
+		return false
+	}
+	return offset <= size - length - BLOCK_TRAILER_SIZE
+}
+
 @(private = "file")
 run_ensure_open_locked :: proc(r: ^Run) -> (err: Error) {
 	if r.opened {
@@ -71,10 +81,17 @@ run_ensure_open_locked :: proc(r: ^Run) -> (err: Error) {
 	index_length := get_u64le(footer[24:])
 	filter_offset := get_u64le(footer[32:])
 	filter_length := get_u64le(footer[40:])
-	if index_offset + index_length + BLOCK_TRAILER_SIZE > u64(size) {
+	// Subtractions, not sums: offset + length wraps for hostile values and
+	// passes a naive bound.
+	if !range_in_file(index_offset, index_length, u64(size)) {
+		return Corruption.Truncated
+	}
+	if flags & RUN_FLAG_HAS_FILTER != 0 && !range_in_file(filter_offset, filter_length, u64(size)) {
 		return Corruption.Truncated
 	}
 
+	// Past the last failure: only now does the run own the handle (it used
+	// to be stored first, then closed on a later error and left dangling).
 	r.f = f
 	r.file_size = u64(size)
 	r.key_only = flags & RUN_FLAG_KEY_ONLY != 0
@@ -83,9 +100,6 @@ run_ensure_open_locked :: proc(r: ^Run) -> (err: Error) {
 	r.index_offset = index_offset
 	r.index_length = index_length
 	if r.has_filter {
-		if filter_offset + filter_length + BLOCK_TRAILER_SIZE > u64(size) {
-			return Corruption.Truncated
-		}
 		r.filter_offset = filter_offset
 		r.filter_length = filter_length
 	}
@@ -194,11 +208,30 @@ run_close :: proc(r: ^Run) {
 // run_filter_check returns false only when the run provably contains no key
 // with the lookup key's prefix.
 run_filter_check :: proc(r: ^Run, key: []byte) -> bool {
-	if !r.has_filter {return true}
+	// Load first: a run opened lazily does not know whether it has a
+	// filter until its footer is read, so testing has_filter before that
+	// let the first lookup in every run through unfiltered.
 	if run_ensure_loaded(r) != nil {
 		return true // fail open; the subsequent seek reports the error
 	}
+	if !r.has_filter {return true}
 	return filter_check(&r.filter, key)
+}
+
+// run_filter_check_prefix returns false only when the run provably holds
+// no key starting with prefix. The filter indexes key[:prefix_len]; every
+// key that starts with a prefix at least that long was indexed under the
+// prefix's first prefix_len bytes, so that is what is looked up. A shorter
+// prefix cannot be answered and passes.
+run_filter_check_prefix :: proc(r: ^Run, prefix: []byte) -> bool {
+	if run_ensure_loaded(r) != nil {
+		return true // fail open; the subsequent seek reports the error
+	}
+	if !r.has_filter {return true}
+	if r.filter.prefix_len <= 0 || len(prefix) < r.filter.prefix_len {
+		return true
+	}
+	return filter_may_contain_prefix(&r.filter, prefix[:r.filter.prefix_len])
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +298,12 @@ verify_block_trailer :: proc(buf: []byte) -> Error {
 // run_block_payload fetches a data block, through the cache when present.
 // The returned handle must be released; payload is valid until then.
 run_block_payload :: proc(r: ^Run, offset, length: u64) -> (payload: []byte, handle: Cache_Handle, err: Error) {
+	// The handle comes from an index block. Its checksum says the bytes
+	// are what was written, not that they are sane: an out-of-range one
+	// would otherwise become a multi-gigabyte allocation.
+	if !range_in_file(offset, length, r.file_size) {
+		return nil, {}, Corruption.Bad_Block
+	}
 	if r.cache != nil {
 		return cache_get(r.cache, r, offset, length)
 	}

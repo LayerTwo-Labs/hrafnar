@@ -22,6 +22,7 @@ Usage_Error :: enum {
 	None,
 	Bad_Config,
 	Key_Too_Short,
+	Key_Too_Long,
 	Keys_Out_Of_Order,
 	Wrong_Bucket,
 	Bucket_Busy,
@@ -66,11 +67,18 @@ config_fill_defaults :: proc(cfg: Config) -> (out: Config) {
 	return
 }
 
+// MAX_KEY_LEN: the longest key a run may hold. Key lengths are recorded in
+// 16 bits in the manifest; a longer key would be written truncated there
+// and the database would not open again.
+MAX_KEY_LEN :: 65535
+
 config_validate :: proc(cfg: Config) -> Error {
 	if cfg.bucket_bits < 1 || cfg.bucket_bits > 24 {return Usage_Error.Bad_Config}
 	if cfg.block_size < 64 {return Usage_Error.Bad_Config}
 	if cfg.restart_interval < 1 {return Usage_Error.Bad_Config}
-	if cfg.filter_prefix_len < 0 {return Usage_Error.Bad_Config}
+	// The manifest stores the prefix length, and every run's key bounds, in
+	// 16 bits.
+	if cfg.filter_prefix_len < 0 || cfg.filter_prefix_len > MAX_KEY_LEN {return Usage_Error.Bad_Config}
 	if cfg.filter_bits_per_key < 0 {return Usage_Error.Bad_Config}
 	return nil
 }

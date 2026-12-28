@@ -154,8 +154,14 @@ Hash: XXH64 of the prefix, split into two 32-bit halves for double hashing
 `bits_per_key` in the config.
 
 `prefix_len` is set per keyspace by the caller at database creation and stored in the manifest.
-For Hugin's history keyspace it is 32 (the full scripthash), so a scan for one address touches
-only the runs that can contain it.
+It must not exceed the part of the key a scan knows: a key shorter than `prefix_len` is hashed
+whole, which is a full-key filter again.
+
+Point lookups (`db_get`) always consult it. A scan does when the caller says what it is
+scanning for: `iter_make_bucket(db, bucket, allocator, prefix)` takes the prefix as a promise
+that only keys starting with it will be read, and leaves out every run whose filter rules it
+out (a prefix shorter than `prefix_len` cannot be checked, and nothing is left out). A scan
+without the argument reads every run in the bucket.
 
 ### 2.5 Footer
 

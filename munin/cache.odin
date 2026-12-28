@@ -178,11 +178,25 @@ cache_handle_release :: proc(h: ^Cache_Handle) {
 // cache_drop_run removes every cached block belonging to a run, called when
 // the run file is deleted. Pinned entries are marked and freed on release.
 cache_drop_run :: proc(c: ^Cache, run_id: u64) {
+	ids := make(map[u64]struct {}, context.temp_allocator)
+	ids[run_id] = {}
+	cache_drop_runs(c, &ids)
+}
+
+// cache_drop_runs is cache_drop_run for a set. Dropping a run means
+// walking every cached block, since blocks are keyed by (run, offset); a
+// merge that retires several runs — and a batch of merges published
+// together retires hundreds — pays for that walk once here instead of
+// once per run, each time under every shard's lock.
+cache_drop_runs :: proc(c: ^Cache, run_ids: ^map[u64]struct {}) {
+	if len(run_ids) == 0 {
+		return
+	}
 	for &s in c.shards {
 		sync.mutex_lock(&s.mu)
 		to_remove := make([dynamic]Cache_Key, context.temp_allocator)
 		for key, e in s.entries {
-			if key.run_id != run_id {continue}
+			if key.run_id not_in run_ids {continue}
 			append(&to_remove, key)
 			lru_unlink(&s, e)
 			s.bytes_used -= len(e.payload)

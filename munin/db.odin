@@ -21,6 +21,20 @@ Db :: struct {
 	active_ingests: map[u32]^Ingest,
 	pending_runs:   [dynamic]Manifest_Run, // finished ingests awaiting commit
 	obsolete:       [dynamic]^Run, // dropped from manifest, pinned by iterators
+	// Staged compactions (db_compact_bucket with staged = true): merged in
+	// memory and on disk, not yet in the manifest. See db_compact_commit.
+	staged_new:     [dynamic]Manifest_Run, // records for the merged runs
+	staged_dropped: map[u64]struct {}, // ids of the runs they replace
+	staged_old:     [dynamic]^Run, // those runs' handles; files still on disk
+	// Leave a compacted-away run's file on disk instead of unlinking it.
+	// Pins protect readers on THIS handle only. A second, read-only handle
+	// on the same directory still lists the old runs and opens them
+	// lazily, so unlinking at once turns its next read into Not_Exist.
+	// With this set the file simply becomes an orphan, and the owner's
+	// next db_open removes it — by which time such a reader has reopened.
+	keep_retired_files: bool,
+	// Tests only: make the directory sync after a manifest rename fail.
+	debug_fail_dir_sync: bool,
 	allocator:      runtime.Allocator,
 }
 
@@ -72,7 +86,7 @@ db_create :: proc(
 	db = db_alloc(dir, cfg, allocator) or_return
 	manifest_init(&db.manifest, cfg, allocator)
 
-	werr := manifest_write(dir, &db.manifest)
+	_, werr := manifest_write(dir, &db.manifest)
 	if werr != nil {
 		db_free(db)
 		return nil, werr
@@ -80,13 +94,35 @@ db_create :: proc(
 	return db, nil
 }
 
-db_open :: proc(dir: string, allocator := context.allocator) -> (db: ^Db, err: Error) {
+// db_open opens an existing database.
+//
+// read_only opens it without modifying the directory: no stale tmp manifest
+// is discarded and no orphan run is deleted. Those cleanups are only safe
+// for the one handle that owns the directory — a run file that is not in
+// the manifest is an orphan to that owner, but to anyone else it may be
+// another handle's ingest or compaction output, written and not yet
+// committed. Deleting it there loses the data and leaves the owner to
+// commit a manifest that names a missing file.
+//
+// cache_bytes sizes this handle's block cache (0 = the default). It is the
+// one setting the manifest does not record: it belongs to the process
+// opening the database, not to the files. There used to be no way to pass
+// it, so every handle took the 256 MiB default whatever its owner wanted.
+db_open :: proc(
+	dir: string,
+	allocator := context.allocator,
+	read_only := false,
+	cache_bytes := 0,
+) -> (
+	db: ^Db,
+	err: Error,
+) {
 	m, merr := manifest_read(dir, allocator)
 	if merr != nil {
 		// A tmp manifest without a real one is a crash before the rename
 		// committed: a complete but unpublished generation. Never promote
 		// it; the caller was never told it committed.
-		if os_is_not_exist(merr) {
+		if !read_only && os_is_not_exist(merr) {
 			tmp := fmt.tprintf("%s/%s", dir, MANIFEST_TMP_NAME)
 			if _, terr := os.stat(tmp, context.temp_allocator); terr == nil {
 				log.warnf("munin: discarding uncommitted %s", tmp)
@@ -102,6 +138,7 @@ db_open :: proc(dir: string, allocator := context.allocator) -> (db: ^Db, err: E
 			key_only            = m.key_only,
 			filter_prefix_len   = int(m.prefix_len) if m.has_filter else 0,
 			filter_bits_per_key = int(m.bits_per_key),
+			cache_bytes         = max(cache_bytes, 0),
 		},
 	)
 
@@ -123,7 +160,7 @@ db_open :: proc(dir: string, allocator := context.allocator) -> (db: ^Db, err: E
 	// Leftover tmp manifest from a crash after a successful generation was
 	// already committed: stale, discard.
 	tmp := fmt.tprintf("%s/%s", dir, MANIFEST_TMP_NAME)
-	if _, terr := os.stat(tmp, context.temp_allocator); terr == nil {
+	if _, terr := os.stat(tmp, context.temp_allocator); !read_only && terr == nil {
 		log.warnf("munin: discarding stale %s", tmp)
 		os.remove(tmp)
 	}
@@ -140,7 +177,9 @@ db_open :: proc(dir: string, allocator := context.allocator) -> (db: ^Db, err: E
 
 	// Any .run file not in the manifest is an orphan from an interrupted
 	// write: log and delete.
-	db_delete_orphans(db) or_return
+	if !read_only {
+		db_delete_orphans(db) or_return
+	}
 	return db, nil
 }
 
@@ -163,8 +202,8 @@ db_commit :: proc(db: ^Db) -> (err: Error) {
 	append(&db.manifest.runs, ..db.pending_runs[:])
 	clear(&db.pending_runs)
 
-	werr := manifest_write(db.dir, &db.manifest)
-	if werr != nil {
+	published, werr := manifest_write(db.dir, &db.manifest, db.debug_fail_dir_sync)
+	if werr != nil && !published {
 		// Roll the in-memory manifest back; the files stay on disk as
 		// orphans for the next open to clean.
 		for &mr in db.manifest.runs[old_count:] {
@@ -180,7 +219,9 @@ db_commit :: proc(db: ^Db) -> (err: Error) {
 		r := run_make_lazy(path, mr.run_id, mr.file_size, &db.cache, db.allocator) or_return
 		db_track_run(db, mr.bucket, r)
 	}
-	return nil
+	// Non-nil here means: published (this handle and every reader now see
+	// the new runs) but not known to be durable.
+	return werr
 }
 
 // db_get returns a copy of the value for key, allocated from the given
@@ -259,19 +300,49 @@ iter_make :: proc(db: ^Db, allocator := context.allocator) -> ^Iter {
 // iter_make_bucket returns a merging iterator over a single bucket's runs
 // — the right tool whenever the key prefix determines the bucket, which
 // turns a merge over thousands of runs into one over a handful.
-iter_make_bucket :: proc(db: ^Db, bucket: u32, allocator := context.allocator) -> ^Iter {
+//
+// prefix, when given, is a promise: the caller will only read keys that
+// start with it (seek at or after it, stop at the first key without it).
+// Runs whose filter proves they hold no such key are then left out, so a
+// scan costs a seek — an index search and usually a block read — only in
+// the runs that can contribute. Without it, a scan for one prefix paid
+// that in every run of the bucket, and a bucket collects a run per ingest
+// until it is merged. Keys outside the prefix may be missing from what
+// such an iterator returns; a caller that needs them must not pass one.
+iter_make_bucket :: proc(db: ^Db, bucket: u32, allocator := context.allocator, prefix: []byte = nil) -> ^Iter {
 	it := new(Iter, allocator)
 	iter_init(it, allocator)
 	it.db = db
 
+	// Pin under the lock; consult filters outside it (loading one reads
+	// the file).
+	pinned := make([dynamic]^Run, context.temp_allocator)
 	sync.mutex_lock(&db.mu)
 	if runs, has := db.bucket_runs[bucket]; has {
 		for r in runs {
 			r.refs += 1
-			iter_add_run(it, r)
+			append(&pinned, r)
 		}
 	}
 	sync.mutex_unlock(&db.mu)
+
+	skipped := 0
+	for r, i in pinned {
+		if len(prefix) > 0 && !run_filter_check_prefix(r, prefix) {
+			pinned[skipped], pinned[i] = pinned[i], pinned[skipped]
+			skipped += 1
+			continue
+		}
+		iter_add_run(it, r)
+	}
+	if skipped > 0 {
+		sync.mutex_lock(&db.mu)
+		for r in pinned[:skipped] {
+			r.refs -= 1
+		}
+		db_sweep_obsolete(db)
+		sync.mutex_unlock(&db.mu)
+	}
 	return it
 }
 
@@ -329,6 +400,9 @@ db_alloc :: proc(
 	db.active_ingests = make(map[u32]^Ingest, allocator)
 	db.pending_runs = make([dynamic]Manifest_Run, allocator)
 	db.obsolete = make([dynamic]^Run, allocator)
+	db.staged_new = make([dynamic]Manifest_Run, allocator)
+	db.staged_dropped = make(map[u64]struct {}, allocator)
+	db.staged_old = make([dynamic]^Run, allocator)
 	cache_init(&db.cache, cfg.cache_bytes, allocator)
 	db.allocator = allocator
 	return db, nil
@@ -344,6 +418,19 @@ db_free :: proc(db: ^Db) {
 		run_close(r)
 	}
 	delete(db.obsolete)
+	// Staged but never committed: the manifest on disk still names the old
+	// runs, whose files were left alone, so nothing is lost. The merged
+	// files are orphans for the next open.
+	for &mr in db.staged_new {
+		delete(mr.min_key, db.allocator)
+		delete(mr.max_key, db.allocator)
+	}
+	delete(db.staged_new)
+	delete(db.staged_dropped)
+	for r in db.staged_old {
+		run_close(r)
+	}
+	delete(db.staged_old)
 	for _, &lst in db.bucket_runs {
 		delete(lst)
 	}
@@ -377,6 +464,7 @@ db_delete_orphans :: proc(db: ^Db) -> (err: Error) {
 	if rerr != nil {
 		return rerr
 	}
+	removed := 0
 	for e in entries {
 		name := e.name
 		if !strings.has_suffix(name, ".run") {
@@ -388,9 +476,16 @@ db_delete_orphans :: proc(db: ^Db) -> (err: Error) {
 			_, known = db.runs[id]
 		}
 		if !known {
-			log.warnf("munin: deleting orphan run file %s", name)
+			log.debugf("munin: deleting orphan run file %s", name)
 			os.remove(fmt.tprintf("%s/%s", db.dir, name))
+			removed += 1
 		}
+	}
+	if removed > 0 {
+		// Either retired by a compaction that left its inputs for a
+		// reader (keep_retired_files), or written by an ingest or
+		// compaction that never committed.
+		log.infof("munin: removed %d run files in %s that the manifest no longer references", removed, db.dir)
 	}
 	return nil
 }

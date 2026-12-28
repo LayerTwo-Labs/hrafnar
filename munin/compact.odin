@@ -34,7 +34,18 @@ db_bucket_run_count :: proc(db: ^Db, bucket: u32) -> int {
 // db_compact_bucket merges all of a bucket's runs into one level-1 run.
 // No-op when the bucket has fewer than two runs. Concurrent ingest into
 // the same bucket is excluded via the same reservation ingests use.
-db_compact_bucket :: proc(db: ^Db, bucket: u32) -> (err: Error) {
+//
+// staged = false publishes at once: one manifest rewrite (the whole
+// manifest, with two fsyncs) per call. That is the right cost for one
+// bucket and ruinous for a sweep — thousands of buckets each rewriting a
+// manifest that lists every run in the database.
+//
+// staged = true does the merge and switches this handle's readers to the
+// merged run, but leaves the manifest and the old files alone until
+// db_compact_commit, which publishes any number of staged merges with a
+// single rewrite. Until then the directory is exactly what the manifest
+// on disk describes, so stopping at any point loses nothing.
+db_compact_bucket :: proc(db: ^Db, bucket: u32, staged := false) -> (err: Error) {
 	if bucket >= 1 << db.cfg.bucket_bits {
 		return Usage_Error.Wrong_Bucket
 	}
@@ -123,11 +134,47 @@ db_compact_bucket :: proc(db: ^Db, bucket: u32) -> (err: Error) {
 	for r in old_runs {
 		old_ids[r.run_id] = {}
 	}
+
+	if staged {
+		new_run, oerr := run_make_lazy(path, run_id, res.file_size, &db.cache, db.allocator)
+		if oerr != nil {
+			delete(min_key, db.allocator)
+			delete(max_key, db.allocator)
+			return oerr
+		}
+		append(
+			&db.staged_new,
+			Manifest_Run {
+				run_id      = run_id,
+				bucket      = bucket,
+				level       = 1,
+				entry_count = res.entry_count,
+				file_size   = res.file_size,
+				min_key     = min_key,
+				max_key     = max_key,
+			},
+		)
+		db_swap_bucket_runs(db, bucket, old_ids, new_run)
+		unpin = false
+		for r in old_runs {
+			db.staged_dropped[r.run_id] = {}
+			delete_key(&db.runs, r.run_id)
+			r.refs -= 1
+			append(&db.staged_old, r)
+		}
+		return nil
+	}
+
+	// The dropped records' keys are freed only once the new manifest is
+	// durable. Freeing them here, before the write, left the rollback
+	// below restoring records with dangling keys: the next manifest
+	// encode serialised freed memory under a valid CRC, and the next
+	// compaction or close freed it a second time.
 	kept := make([dynamic]Manifest_Run, db.allocator)
+	dropped := make([dynamic]Manifest_Run, context.temp_allocator)
 	for &mr in db.manifest.runs {
 		if mr.run_id in old_ids {
-			delete(mr.min_key, db.allocator)
-			delete(mr.max_key, db.allocator)
+			append(&dropped, mr)
 			continue
 		}
 		append(&kept, mr)
@@ -147,8 +194,8 @@ db_compact_bucket :: proc(db: ^Db, bucket: u32) -> (err: Error) {
 	old_manifest_runs := db.manifest.runs
 	db.manifest.runs = kept
 
-	werr := manifest_write(db.dir, &db.manifest)
-	if werr != nil {
+	published, werr := manifest_write(db.dir, &db.manifest, db.debug_fail_dir_sync)
+	if werr != nil && !published {
 		// Restore the previous manifest state; the new file becomes an
 		// orphan for the next open to clean up.
 		for &mr in db.manifest.runs {
@@ -162,6 +209,18 @@ db_compact_bucket :: proc(db: ^Db, bucket: u32) -> (err: Error) {
 		return werr
 	}
 	delete(old_manifest_runs)
+	if werr != nil {
+		// Published, durability unknown. If the rename is lost in a crash
+		// the OLD manifest comes back, and it names the runs about to be
+		// retired: their files must outlive this handle. Left in place
+		// they are orphans to whichever manifest survives, and the next
+		// owner's open removes them.
+		db.keep_retired_files = true
+	}
+	for &mr in dropped {
+		delete(mr.min_key, db.allocator)
+		delete(mr.max_key, db.allocator)
+	}
 
 	// Register the new run (lazily opened) and swap the in-memory maps.
 	new_run, oerr := run_make_lazy(path, run_id, res.file_size, &db.cache, db.allocator)
@@ -171,18 +230,15 @@ db_compact_bucket :: proc(db: ^Db, bucket: u32) -> (err: Error) {
 		return oerr
 	}
 
-	blist := &db.bucket_runs[bucket]
-	clear(blist)
-	append(blist, new_run)
-	db.runs[run_id] = new_run
+	db_swap_bucket_runs(db, bucket, old_ids, new_run)
 
 	// Unpin and retire the old runs.
 	unpin = false
 	for r in old_runs {
 		delete_key(&db.runs, r.run_id)
 		r.refs -= 1
-		db_retire_run(db, r)
 	}
+	db_retire_runs(db, old_runs[:])
 	log.debugf(
 		"munin: compacted bucket %04x: %d runs -> run %08x (%d entries)",
 		bucket,
@@ -190,25 +246,142 @@ db_compact_bucket :: proc(db: ^Db, bucket: u32) -> (err: Error) {
 		run_id,
 		res.entry_count,
 	)
-	return nil
+	// Non-nil: the merge is published but not known to be durable.
+	return werr
 }
 
 // db_retire_run removes a run that is no longer in the manifest. Deletion
 // happens now if unpinned, or when the last iterator releases it.
 // Caller holds db.mu.
-db_retire_run :: proc(db: ^Db, r: ^Run) {
+db_retire_run :: proc(db: ^Db, r: ^Run, cache_dropped := false) {
 	if r.refs > 0 {
 		append(&db.obsolete, r)
 		return
 	}
-	db_delete_run_now(db, r)
+	db_delete_run_now(db, r, cache_dropped)
 }
 
+// db_retire_runs retires a set of runs with one pass over the block cache.
 // Caller holds db.mu.
-db_delete_run_now :: proc(db: ^Db, r: ^Run) {
-	cache_drop_run(&db.cache, r.run_id)
+@(private = "file")
+db_retire_runs :: proc(db: ^Db, runs: []^Run) {
+	ids := make(map[u64]struct {}, context.temp_allocator)
+	for r in runs {
+		if r.refs == 0 {
+			ids[r.run_id] = {}
+		}
+	}
+	cache_drop_runs(&db.cache, &ids)
+	for r in runs {
+		db_retire_run(db, r, true)
+	}
+}
+
+// cache_dropped: the caller has already cleared this run's blocks from the
+// cache. Caller holds db.mu.
+db_delete_run_now :: proc(db: ^Db, r: ^Run, cache_dropped := false) {
+	if !cache_dropped {
+		cache_drop_run(&db.cache, r.run_id)
+	}
 	path := r.path
-	log.debugf("munin: deleting obsolete run %08x", r.run_id)
-	os_remove_best_effort(path)
+	if db.keep_retired_files {
+		log.debugf("munin: retired run %08x (file left for the next open to remove)", r.run_id)
+	} else {
+		log.debugf("munin: deleting obsolete run %08x", r.run_id)
+		os_remove_best_effort(path)
+	}
 	run_close(r)
+}
+
+// db_swap_bucket_runs replaces exactly the runs that were merged. The lock
+// was released for the merge, and a db_commit in that window may have added
+// a run to this bucket; clearing the whole list dropped it from every read
+// path (while it stayed in the manifest) until the next open.
+// Caller holds db.mu.
+@(private = "file")
+db_swap_bucket_runs :: proc(db: ^Db, bucket: u32, old_ids: map[u64]struct {}, new_run: ^Run) {
+	blist := &db.bucket_runs[bucket]
+	survivors := 0
+	for r in blist^ {
+		if r.run_id in old_ids {
+			continue
+		}
+		blist[survivors] = r
+		survivors += 1
+	}
+	resize(blist, survivors)
+	append(blist, new_run)
+	db.runs[new_run.run_id] = new_run
+}
+
+// db_compact_staged reports how many merges are waiting for
+// db_compact_commit.
+db_compact_staged :: proc(db: ^Db) -> int {
+	sync.mutex_lock(&db.mu)
+	defer sync.mutex_unlock(&db.mu)
+	return len(db.staged_new)
+}
+
+// db_compact_commit publishes every staged merge with one manifest
+// rewrite, then retires the runs they replaced. On failure nothing is
+// published and the staged state is kept: the caller may retry, or close —
+// the manifest on disk still describes files that are all present.
+db_compact_commit :: proc(db: ^Db) -> (err: Error) {
+	sync.mutex_lock(&db.mu)
+	defer sync.mutex_unlock(&db.mu)
+	if len(db.staged_new) == 0 {
+		return nil
+	}
+
+	kept := make([dynamic]Manifest_Run, 0, len(db.manifest.runs) + len(db.staged_new), db.allocator)
+	dropped := make([dynamic]Manifest_Run, context.temp_allocator)
+	for &mr in db.manifest.runs {
+		if mr.run_id in db.staged_dropped {
+			append(&dropped, mr)
+		} else {
+			append(&kept, mr)
+		}
+	}
+	// A staged run can itself have been merged again before any commit;
+	// it then appears in both lists and must never reach the manifest.
+	for &mr in db.staged_new {
+		if mr.run_id not_in db.staged_dropped {
+			append(&kept, mr)
+		}
+	}
+	old_manifest_runs := db.manifest.runs
+	db.manifest.runs = kept
+
+	published, werr := manifest_write(db.dir, &db.manifest, db.debug_fail_dir_sync)
+	if werr != nil && !published {
+		delete(kept)
+		db.manifest.runs = old_manifest_runs
+		return werr
+	}
+	delete(old_manifest_runs)
+	if werr != nil {
+		// Published, durability unknown. If the rename is lost in a crash
+		// the OLD manifest comes back, and it names the runs about to be
+		// retired: their files must outlive this handle. Left in place
+		// they are orphans to whichever manifest survives, and the next
+		// owner's open removes them.
+		db.keep_retired_files = true
+	}
+	for &mr in dropped {
+		delete(mr.min_key, db.allocator)
+		delete(mr.max_key, db.allocator)
+	}
+	for &mr in db.staged_new {
+		if mr.run_id in db.staged_dropped {
+			delete(mr.min_key, db.allocator)
+			delete(mr.max_key, db.allocator)
+		}
+	}
+	log.debugf("munin: published %d staged merges, retiring %d runs", len(db.staged_new), len(db.staged_old))
+	clear(&db.staged_new)
+	clear(&db.staged_dropped)
+	db_retire_runs(db, db.staged_old[:])
+	clear(&db.staged_old)
+	// Non-nil: the merges are published but not known to be durable.
+	return werr
 }

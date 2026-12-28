@@ -198,7 +198,9 @@ block_iter_parse_next :: proc(it: ^Block_Iter) {
 		if n2 == 0 {it.valid = false; it.err = Corruption.Bad_Block; return}
 		rest = rest[n2:]
 	}
-	if int(shared) > len(it.key) || unshared > u64(len(rest)) || vlen > u64(len(rest)) - unshared {
+	// Compared as u64: a huge varint converted to int first goes negative
+	// and slips past a signed check, then panics in the resize below.
+	if shared > u64(len(it.key)) || unshared > u64(len(rest)) || vlen > u64(len(rest)) - unshared {
 		it.valid = false
 		it.err = Corruption.Bad_Block
 		return
@@ -241,6 +243,12 @@ block_iter_seek :: proc(it: ^Block_Iter, target: []byte) {
 	}
 
 	it.offset = block_restart_offset(b, lo)
+	if it.offset >= b.entries_end {
+		// A restart pointing outside the entries: the block lies.
+		it.valid = false
+		it.err = Corruption.Bad_Block
+		return
+	}
 	clear(&it.key)
 	block_iter_parse_next(it)
 	for it.valid && bytes.compare(it.key[:], target) < 0 {

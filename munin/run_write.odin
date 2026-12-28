@@ -42,6 +42,9 @@ Run_Writer :: struct {
 	pending_length: u64,
 	pending:        bool,
 	sep_buf:        [dynamic]byte,
+	// Output buffer. Blocks are a few KB; writing each one (and then its
+	// five-byte trailer) with its own syscall was two syscalls per block.
+	wbuf:           [dynamic]byte,
 	filter:         Filter_Builder,
 	entry_count:    u64,
 	min_key:        [dynamic]byte,
@@ -80,6 +83,7 @@ run_writer_begin :: proc(
 	block_writer_init(&w.iw, cfg.restart_interval, false, allocator)
 	w.pending_last = make([dynamic]byte, allocator)
 	w.sep_buf = make([dynamic]byte, allocator)
+	w.wbuf = make([dynamic]byte, 0, RUN_WRITE_BUFFER, allocator)
 	w.pending = false
 	if cfg.filter_prefix_len > 0 {
 		filter_builder_init(&w.filter, cfg.filter_prefix_len, cfg.filter_bits_per_key, allocator)
@@ -97,6 +101,7 @@ run_writer_destroy :: proc(w: ^Run_Writer) {
 	block_writer_destroy(&w.iw)
 	delete(w.pending_last)
 	delete(w.sep_buf)
+	delete(w.wbuf)
 	if w.cfg.filter_prefix_len > 0 {
 		filter_builder_destroy(&w.filter)
 	}
@@ -118,6 +123,9 @@ run_writer_abort :: proc(w: ^Run_Writer) {
 run_writer_add :: proc(w: ^Run_Writer, key, value: []byte) -> Error {
 	if w.finished || w.f == nil {
 		return Usage_Error.Ingest_Misuse
+	}
+	if len(key) > MAX_KEY_LEN {
+		return Usage_Error.Key_Too_Long
 	}
 	// Cross-block ordering: the block writer only checks within the current
 	// block, so check against the run-wide max here.
@@ -160,13 +168,15 @@ run_writer_finish :: proc(w: ^Run_Writer) -> (res: Run_Writer_Result, err: Error
 	if w.finished || w.f == nil {
 		return {}, Usage_Error.Ingest_Misuse
 	}
-	if w.entry_count == 0 {
-		return {}, Usage_Error.Ingest_Misuse
-	}
 	defer if err != nil {
 		os.close(w.f)
 		os.remove(w.path)
 		w.f = nil
+	}
+	if w.entry_count == 0 {
+		// Nothing to write is a caller mistake, but the file was already
+		// created: it must not be left open and empty on disk.
+		return {}, Usage_Error.Ingest_Misuse
 	}
 
 	if w.bw.entry_count > 0 {
@@ -205,9 +215,10 @@ run_writer_finish :: proc(w: ^Run_Writer) -> (res: Run_Writer_Result, err: Error
 	put_u64le(footer[48:], w.entry_count)
 	put_u32le(footer[56:], crc32c(footer[:56]))
 	// bytes 60..63 reserved, zero
-	write_all(w.f, footer[:]) or_return
+	buffered_write(w, footer[:]) or_return
 	w.offset += RUN_FOOTER_SIZE
 
+	buffered_flush(w) or_return
 	os.sync(w.f) or_return
 	os.close(w.f) or_return
 	w.f = nil
@@ -257,9 +268,32 @@ write_block :: proc(w: ^Run_Writer, payload: []byte) -> (err: Error) {
 	trailer[0] = 0 // no compression
 	crc := crc32c_update(crc32c(payload), trailer[:1])
 	put_u32le(trailer[1:], crc)
-	write_all(w.f, payload) or_return
-	write_all(w.f, trailer[:]) or_return
+	buffered_write(w, payload) or_return
+	buffered_write(w, trailer[:]) or_return
 	w.offset += u64(len(payload)) + BLOCK_TRAILER_SIZE
+	return nil
+}
+
+RUN_WRITE_BUFFER :: 256 << 10
+
+@(private = "file")
+buffered_write :: proc(w: ^Run_Writer, data: []byte) -> (err: Error) {
+	if len(w.wbuf) + len(data) > RUN_WRITE_BUFFER {
+		buffered_flush(w) or_return
+		if len(data) >= RUN_WRITE_BUFFER {
+			return write_all(w.f, data) // too big to be worth copying
+		}
+	}
+	append(&w.wbuf, ..data)
+	return nil
+}
+
+@(private = "file")
+buffered_flush :: proc(w: ^Run_Writer) -> (err: Error) {
+	if len(w.wbuf) > 0 {
+		write_all(w.f, w.wbuf[:]) or_return
+		clear(&w.wbuf)
+	}
 	return nil
 }
 

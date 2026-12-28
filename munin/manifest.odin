@@ -164,7 +164,15 @@ manifest_decode :: proc(
 }
 
 // manifest_write persists the manifest with the full durability protocol.
-manifest_write :: proc(dir: string, m: ^Manifest) -> (err: Error) {
+//
+// `published` says whether the rename happened. The two failures are not
+// the same thing and callers must not treat them alike: before the rename
+// nothing changed; after it, the new manifest IS the database for every
+// reader from now on, and the only thing an error can still mean is that
+// its durability is unconfirmed. A caller that rolled its own state back
+// on such an error went on working from a manifest that was no longer the
+// one on disk.
+manifest_write :: proc(dir: string, m: ^Manifest, fail_dir_sync := false) -> (published: bool, err: Error) {
 	buf := make([dynamic]byte, context.temp_allocator)
 	manifest_encode(m, &buf)
 
@@ -173,27 +181,38 @@ manifest_write :: proc(dir: string, m: ^Manifest) -> (err: Error) {
 
 	f, oerr := os.open(tmp_path, {.Write, .Create, .Trunc}, os.Permissions_Read_All + {.Write_User})
 	if oerr != nil {
-		return oerr
+		return false, oerr
 	}
 	werr := write_all(f, buf[:])
 	if werr == nil {
 		// Assigning an os.Error into the Error union wraps even a nil
 		// value into a non-nil union; only assign after a nil check.
-		if serr := os.sync(f); serr != nil {
+		if serr := file_sync_full(f); serr != nil {
 			werr = serr
 		}
 	}
 	cerr := os.close(f)
 	if werr != nil {
-		return werr
+		return false, werr
 	}
 	if cerr != nil {
-		return cerr
+		return false, cerr
 	}
 
-	os.rename(tmp_path, final_path) or_return
-	dir_sync(dir) or_return
-	return nil
+	if rerr := os.rename(tmp_path, final_path); rerr != nil {
+		return false, rerr
+	}
+	if fail_dir_sync {
+		return true, os.Error(os.General_Error.Broken_Pipe) // test hook: any IO error
+	}
+	// One retry: a transient failure here is worth a second attempt
+	// before reporting a commit whose durability is unknown.
+	if dir_sync(dir) != nil {
+		if serr := dir_sync(dir); serr != nil {
+			return true, serr
+		}
+	}
+	return true, nil
 }
 
 manifest_read :: proc(
@@ -216,7 +235,7 @@ manifest_read :: proc(
 @(private)
 dir_sync :: proc(dir: string) -> (err: Error) {
 	f := os.open(dir, {.Read}) or_return
-	serr := os.sync(f)
+	serr := file_sync_full(f)
 	cerr := os.close(f)
 	if serr != nil {
 		return serr
