@@ -561,8 +561,12 @@ same transactions, so those rows are not byte for byte the same work.
 The merkle-proof rows differ most because hrafnar keeps a block's txids and the upper
 levels of its merkle tree in memory once the block has been asked for, checked against
 the header's merkle root when built; a proof is then a lookup and a few hashes. On this
-chain every block fits in that cache, so the rows show the cached case only: the first
-proof for a block pays for reading and hashing the whole block. The answers are the
+chain every block fits in that cache, so the rows show the cached case only. The first
+proof for a block has to read and hash the whole block: 0.78 ms here (blocks of about
+2,000 transactions and 480 KB), against hematite's 0.30 ms for any proof, first or
+not. On a long chain the cache (256 MB) holds a small share of the blocks, so proofs
+for old transactions are mostly first proofs, and for those hrafnar is the slower of
+the two. The answers are the
 same: the 2,000 proofs of the request set, fetched from all three servers over both
 REST and Electrum, were identical in height, position and branch, and each folds to
 the merkle root Bitcoin Core reports for its block.
