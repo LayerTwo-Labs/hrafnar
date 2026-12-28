@@ -159,7 +159,7 @@ Config :: struct {
 	// peak memory is workers x bucket size, and a box with a large
 	// bitcoind on it has far less headroom than its core count suggests.
 	memory_budget: u32,
-	promote_batch: u32, // min blocks below the horizon before promoting, default 24
+	promote_batch: u32, // min blocks below the horizon before promoting, default 150
 	workers:     int, // 0 = core count
 	// Mempool tracking talks to bitcoind's JSON-RPC (the on-chain index
 	// never does). Empty rpc_url means 127.0.0.1:8332; auth comes from

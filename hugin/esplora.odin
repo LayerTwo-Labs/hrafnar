@@ -705,8 +705,13 @@ ea_addr_route :: proc(
 
 @(private = "file")
 ea_addr_summary :: proc(ctx: ^Electrum_Ctx, sh: [32]u8, addr_str: string, allocator: runtime_Allocator) -> (int, string, string) {
-	if gcode, gmsg := ea_guard(ctx, sh); gcode != 0 {
-		return ea_text(gcode, gmsg, allocator)
+	// Totals on an exact index are remembered and cost the same for any
+	// address, so there is nothing to protect. A compact index has to
+	// verify the whole history the first time, and that stays bounded.
+	if ctx.idx.compact {
+		if gcode, gmsg := ea_guard(ctx, sh); gcode != 0 {
+			return ea_text(gcode, gmsg, allocator)
+		}
 	}
 	fc, sc, txn: int
 	fs, ss: u64
@@ -1010,9 +1015,11 @@ ea_history_rows :: proc(idx: ^Index, sh: [32]u8, from_height: u32 = 0) -> (entri
 	return out, nil
 }
 
-// ea_guard mirrors the Electrum history guard: on compact indexes (where
-// history enumeration reads the chain) refuse oversized addresses; exact
-// indexes enumerate from rows and stay uncapped.
+// ea_guard mirrors the Electrum history guard: an address with more
+// history rows than the limit is refused where the answer would list or
+// read all of them — its unspent outputs on any index, its totals on a
+// compact one. Paged transaction listings are bounded by the page and
+// never refused.
 @(private = "file")
 ea_guard :: proc(ctx: ^Electrum_Ctx, sh: [32]u8) -> (status: int, msg: string) {
 	if ctx.max_history <= 0 {

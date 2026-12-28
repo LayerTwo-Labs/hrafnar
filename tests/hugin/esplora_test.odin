@@ -666,4 +666,10 @@ test_esplora_txs_pagination_is_bounded_and_exact :: proc(t: ^testing.T) {
 			heights[i - 1],
 		)
 	}
+
+	// Over the limit, on an exact index: the totals are still served (they
+	// cost the same for any address); the full unspent list is refused.
+	summary := ea_get(t, &ctx, fmt.tprintf("/scripthash/%s", sh_hex), 200, "summary of an address over the limit")
+	testing.expectf(t, strings.contains(summary, `"chain_stats"`), "summary lacks chain_stats: %s", summary)
+	_ = ea_get(t, &ctx, fmt.tprintf("/scripthash/%s/utxo", sh_hex), 400, "unspent list of an address over the limit")
 }

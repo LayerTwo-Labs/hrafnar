@@ -27,6 +27,12 @@ network = mainnet
 ; Worker threads for the bulk build. Default: core count.
 ;workers = 16
 
+; Memory the bulk build may use, in MB. Default: two thirds of the memory
+; available when it starts (cgroup limits honoured). The build lowers its
+; own concurrency to fit; it never refuses to run. A large bitcoind
+; dbcache is memory the build cannot have.
+;memory_budget = 16000
+
 ; Keyspace partition bits. Default: chosen from the size of the chain when
 ; the index is built, at most 12 (4096 buckets); a small chain gets fewer.
 ; An existing index keeps the count it was built with.
@@ -62,9 +68,12 @@ network = mainnet
 ;promote_batch = 150
 
 ; Compact index: 8-byte key prefixes verified against the chain at query
-; time. ~3x smaller on disk (~150GB vs ~450GB for mainnet); address
-; queries pay extra reads. Chosen at build time — changing it later means
-; rebuilding the index.
+; time. Roughly 0.3x the datadir on disk against 0.7x for an exact index
+; (~210 GB vs ~495 GB for mainnet). The first query for an address reads
+; its transactions out of the blocks — milliseconds for a few hundred
+; history entries, longer for deep addresses; the daemon then remembers
+; the verified history (up to 128 MB of them). Chosen at build time —
+; changing it later means rebuilding the index.
 ;compact = on
 
 ; --- mempool (unconfirmed transactions) --------------------------------
@@ -93,10 +102,12 @@ network = mainnet
 ;electrum = off              ; set off to disable serving wallets
 ;electrum_bind = 127.0.0.1:50001
 ;electrum_banner = my hrafnar server
-;electrum_max_history = 5000   ; refuse scripthash queries above this many
-                               ; history rows (protects the serve thread
-                               ; from whale-address scans; balance queries
-                               ; are never capped). 0 = no limit.
+;electrum_max_history = 5000   ; refuse history and unspent listings for a
+                               ; script with more rows than this, on both
+                               ; protocols (balance queries and paged
+                               ; esplora listings are never capped; nor
+                               ; are an exact index's esplora address
+                               ; totals). Zero means no limit.
 
 ; --- esplora HTTP API ---------------------------------------------------
 ; Blockstream-esplora-compatible REST API: decoded transactions, address

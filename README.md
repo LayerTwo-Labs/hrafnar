@@ -509,8 +509,10 @@ machine is a 10-core Apple M1 Max laptop running macOS; nothing here was run on 
 The load generator is ours (one blocking thread per connection) and shares the machine
 with the server, so the rows near 140,000 requests/second show the ceiling of that
 arrangement rather than of any server. Runs vary by several percent — a difference
-under 10% is noise — and the block-arrival figures vary by more. All three were run
-with their defaults; hrafnar with an exact index, 4 I/O threads and 5 query workers.
+under 10% is noise — and the block-arrival figures vary by more. hematite and
+electrs were run with their defaults. hrafnar was run with an exact index and its
+defaults (here 4 I/O threads and 5 query workers) except one: `electrum_max_history = 0`,
+which lifts its limit on listings for addresses with more than 5,000 history rows.
 hrafnar's request rows were measured again after its latest changes, a few hours after
 the other two's.
 
@@ -548,8 +550,10 @@ server answers with the tip. hrafnar and hematite are medians of 3 runs, electrs
 | Electrum unspent, ~290 entries | 68,600 | 38,900 | 17,100 |
 | Electrum balance, busy script | 140,300 | 144,600 | 111,200 |
 
-¹ hematite and electrs refuse address listings above 500 entries by default; hrafnar
-returns all 28,745 outputs.
+¹ hematite and electrs refuse address listings above 500 entries by default. hrafnar's
+default limit is 5,000 history rows and would refuse this one too; it was lifted for
+the run, so the row shows what serving all 28,745 outputs costs. The other busy-address
+rows are not affected by any of the three limits.
 
 hematite's and electrs's transaction pages are about 15% larger than hrafnar's for the
 same transactions, so those rows are not byte for byte the same work.
@@ -666,6 +670,9 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;workers = 12                         ; build threads (default: core count)
 ;bucket_bits = 12                     ; keyspace partitions (default: by chain size, at most 4096)
 ;horizon = 100                        ; reorg horizon in blocks
+;promote_batch = 150                  ; blocks past the horizon before they are moved to the main index
+;memory_budget = 16000                ; MB the bulk build may use (default: 2/3 of available memory)
+;magic = eca5b114                     ; network magic override, for eCash test networks only
 ;compact = on                         ; ~3x smaller index, slow first query per address
 ;rpc = 127.0.0.1:8332                 ; bitcoind RPC for mempool tracking
 ;rpc_cookie = ~/.bitcoin/.cookie      ; default: derived from datadir
@@ -675,7 +682,7 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;electrum = off                       ; Electrum serving is ON by default; off disables
 ;electrum_bind = 127.0.0.1:50001
 ;electrum_banner = my hrafnar server
-;electrum_max_history = 5000
+;electrum_max_history = 5000          ; refuse listings for scripts with more rows; 0 = no limit
 ;esplora = on                         ; esplora-compatible HTTP API (default off)
 ;esplora_bind = 127.0.0.1:3000
 ;query_workers = 8                    ; query threads (default: half the cores, min 4)
@@ -878,27 +885,32 @@ Security reports: [`SECURITY.md`](SECURITY.md).
 
 ## Status
 
-Running against mainnet and verified end to end by real wallets over both protocols:
+**On mainnet.** Run against Bitcoin mainnet and checked end to end with real wallets
+over both protocols. These figures were measured on a 12-core EPYC with NVMe, before
+the serving work described under [Benchmarks](#benchmarks); they have not been taken
+again since, so the serving numbers are a floor rather than the current state:
 
-- full-chain build in ~1h08m (12-core EPYC, NVMe), ~3-6x faster than comparable indexers
+- full-chain build in ~1h08m
 - balances and histories byte-exact against public explorers, including a
-  95,000-BTC-throughput address and merkle proofs identical to mempool.space's
+  95,000-BTC-throughput address, and merkle proofs identical to mempool.space's
 - BDK wallets sync, show balances and history, and broadcast over **both** the Electrum
   server and the esplora API; unconfirmed transactions appear within seconds on both
-- under load on that machine: **3,400 esplora requests/second at a 1.6 ms median**
-  while simultaneously rejecting 1,850 malformed requests/second, a full Electrum
-  wallet sync in **13 ms** and an esplora one in **61 ms** — every request answered,
-  nothing degraded
-- new blocks and mempool churn no longer interrupt serving at all: those run on their
-  own threads
-- eCash mainnet (and its signet and regtest) is supported alongside Bitcoin: its
-  network magic and ports, Bitcoin's address formats, and per-block ASERT difficulty — see
-  [Running against eCash](#running-against-ecash)
-- on a regtest benchmark against hematite and Blockstream's electrs, level or ahead on
-  nearly every request type and on new-block latency — see [Benchmarks](#benchmarks)
-- hot paths use SIMD and hardware instructions where they earn it: block
-  de-obfuscation at ~50 GB/s (36x the scalar loop) and CRC32C on the CPU's own
-  instruction (4.4x the table), both runtime-detected so one binary serves every CPU
+- under load: 3,400 esplora requests/second at a 1.6 ms median while rejecting 1,850
+  malformed requests/second, a full Electrum wallet sync in 13 ms and an esplora one in
+  61 ms, every request answered
+
+**On regtest.** The comparison with hematite and Blockstream's electrs under
+[Benchmarks](#benchmarks): level or ahead on nearly every request type, on index build
+time and on new-block latency. Measured on one macOS laptop.
+
+**eCash.** Mainnet, signet and regtest are supported alongside Bitcoin: the network
+magic and ports, Bitcoin's address formats, and per-block ASERT difficulty — see
+[Running against eCash](#running-against-ecash). Covered by tests; not yet run against
+a full eCash mainnet datadir.
+
+**Not yet done.** The current code has not been run against a full mainnet chain, and
+on Linux it has only been through the test suites in CI — no benchmark and no
+long-running daemon there yet.
 
 Deliberately not included: TLS (front with stunnel/nginx), Electrum peer federation, and
 any second consumer for Munin — the storage engine generalises when something real needs
