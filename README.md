@@ -506,8 +506,9 @@ server reading the same node's files on the same machine, one at a time.
 
 Read these as a comparison on one machine on one day, not as absolute figures. The
 machine is a 10-core Apple M1 Max laptop running macOS; nothing here was run on Linux.
-The load generator is ours (one blocking thread per connection) and shares the machine
-with the server, so the rows near 140,000 requests/second show the ceiling of that
+The load generator is ours (one blocking thread per connection; it and everything else
+needed to repeat this are in [`contrib/regtest-bench`](contrib/regtest-bench)) and
+shares the machine with the server, so the rows near 140,000 requests/second show the ceiling of that
 arrangement rather than of any server. Runs vary by several percent — a difference
 under 10% is noise — and the block-arrival figures vary by more. hematite and
 electrs were run with their defaults. hrafnar was run with an exact index and its
