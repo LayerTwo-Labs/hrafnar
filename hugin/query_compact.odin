@@ -112,48 +112,22 @@ C_History_Cand :: struct {
 	io_index:  u32,
 }
 
-// c_history_resolved is the compact query_history_resolved: scan the
-// main body's sh8 prefix, verify and enrich each candidate from the
-// chain (amounts and txids recovered by reading), then append the recent
-// tier's exact entries.
-c_history_resolved :: proc(
+// c_history_verify checks candidates against the chain, in order, and
+// appends those that really are sh's rows, amounts and txids filled in,
+// and to `spent` the outpoint of each spend row that is.
+// One block walk per distinct height. Stops once res holds `limit` rows
+// (no limit when negative).
+@(private = "file")
+c_history_verify :: proc(
 	idx: ^Index,
 	sh: [32]u8,
-	from_height: u32,
+	cands: []C_History_Cand,
 	limit: int,
-	allocator := context.allocator,
+	res: ^[dynamic]Resolved_History_Entry,
+	spent: ^[dynamic][SPENDS_KEY_LEN]byte, // optional: the outpoint each verified spend row spends
 ) -> (
-	out: []Resolved_History_Entry,
 	err: Error,
 ) {
-	sh := sh
-	res := make([dynamic]Resolved_History_Entry, allocator)
-	defer if err != nil {delete(res)}
-
-	// --- main body candidates -------------------------------------------
-	cands := make([dynamic]C_History_Cand, context.temp_allocator)
-	{
-		bucket := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits) or_return
-		it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator, sh[:8])
-		defer {
-			munin.iter_close(it)
-			free(it, context.temp_allocator)
-		}
-		seek: [12]byte
-		copy(seek[0:8], sh[:8])
-		put_u32be(seek[8:], from_height)
-		munin.iter_seek(it, seek[:]) or_return
-		for munin.iter_valid(it) {
-			key := munin.iter_key(it)
-			if !bytes.has_prefix(key, sh[:8]) {
-				break
-			}
-			h, txnum, dir, io := c_history_key_decode(key)
-			append(&cands, C_History_Cand{height = h, txnum = txnum, direction = dir, io_index = io})
-			munin.iter_next(it) or_return
-		}
-	}
-
 	// --- verify and enrich, one block walk per distinct height ----------
 	// Two reused buffers for the whole scan: one for the block being
 	// walked, one for prevout lookups. Per-call buffers would grow without
@@ -162,7 +136,7 @@ c_history_resolved :: proc(
 	prevout_scratch := make([dynamic]byte, context.temp_allocator)
 	i := 0
 	verify: for i < len(cands) {
-		if limit >= 0 && len(res) >= limit {
+		if limit >= 0 && len(res^) >= limit {
 			break
 		}
 		height := cands[i].height
@@ -181,16 +155,16 @@ c_history_resolved :: proc(
 				tx, ok := tx_iter_next(&it)
 				if !ok {
 					if it.err != nil {
-						return res[:], it.err
+						return it.err
 					}
-					return res[:], Corruption.Bad_Record
+					return Corruption.Bad_Record
 				}
 				cur_txnum = it.index - 1
 				cur_raw = tx.raw
 			}
 			ptx, consumed := tx_parse(cur_raw, cur_txnum == 0)
 			if consumed == 0 {
-				return res[:], Corruption.Bad_Transaction
+				return Corruption.Bad_Transaction
 			}
 			if cacheable {
 				txid_cache_put(idx, height, c.txnum, ptx.txid)
@@ -241,15 +215,21 @@ c_history_resolved :: proc(
 					if !pfound {
 						// The spent output must be older than this spend,
 						// so it lives in the main body of a healthy index.
-						return res[:], Corruption.Unknown_Outpoint
+						return Corruption.Unknown_Outpoint
 					}
 					psh, pamount, perr := c_output_at(idx, ploc, inp.vout, &prevout_scratch)
 					if perr != nil {
-						return res[:], perr
+						return perr
 					}
 					if psh == sh {
 						entry.entry.amount = pamount
 						matched = true
+						if spent != nil {
+							sk: [SPENDS_KEY_LEN]byte
+							copy(sk[0:32], inp.prev_txid[:])
+							put_u32be(sk[32:], inp.vout)
+							append(spent, sk)
+						}
 					}
 					break
 				}
@@ -257,11 +237,158 @@ c_history_resolved :: proc(
 					continue // prefix collision
 				}
 			}
-			append(&res, entry)
-			if limit >= 0 && len(res) >= limit {
+			append(res, entry)
+			if limit >= 0 && len(res^) >= limit {
 				break verify
 			}
 		}
+	}
+	return nil
+}
+
+// c_history_snapshot returns sh's verified main-body history as of this
+// generation: the remembered entry (compact_history.odin), extended by
+// any candidates added since, which are verified now. The caller
+// releases it.
+//
+// ok is false when the history is too long to remember; the caller then
+// verifies what it needs itself. ok with a nil snapshot means the main
+// body has no candidate for sh at all.
+c_history_snapshot :: proc(idx: ^Index, sh: [32]u8) -> (snap: ^Compact_History, ok: bool, err: Error) {
+	sh := sh
+	// `held` is released on every way out; a return that hands it to the
+	// caller clears it first. (Not the named result: a `return nil, ...`
+	// would overwrite that before a defer could release it.)
+	held := compact_history_get(idx.compact_histories, idx.chain, sh)
+	defer compact_history_release(held)
+
+	cands := make([dynamic]C_History_Cand, context.temp_allocator)
+	last_key: [C_HISTORY_KEY_LEN]byte
+	{
+		bucket := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits) or_return
+		it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator, sh[:8])
+		defer {
+			munin.iter_close(it)
+			free(it, context.temp_allocator)
+		}
+		if held != nil {
+			munin.iter_seek(it, held.last_key[:]) or_return
+			if munin.iter_valid(it) && bytes.equal(munin.iter_key(it), held.last_key[:]) {
+				munin.iter_next(it) or_return
+			} else {
+				// This main body does not have the entry's last
+				// candidate: the entry was extended by a newer
+				// generation (see compact_history.odin). Verify from
+				// the start; the newer entry stays in the cache.
+				compact_history_release(held)
+				held = nil
+			}
+		}
+		if held == nil {
+			munin.iter_seek(it, sh[:8]) or_return
+		}
+		for munin.iter_valid(it) {
+			key := munin.iter_key(it)
+			if !bytes.has_prefix(key, sh[:8]) {
+				break
+			}
+			if len(key) != C_HISTORY_KEY_LEN {
+				return nil, false, Corruption.Bad_Record
+			}
+			h, txnum, dir, io := c_history_key_decode(key)
+			append(&cands, C_History_Cand{height = h, txnum = txnum, direction = dir, io_index = io})
+			copy(last_key[:], key)
+			munin.iter_next(it) or_return
+		}
+	}
+	if len(cands) == 0 {
+		snap, held = held, nil
+		return snap, true, nil
+	}
+	known := 0
+	if held != nil {
+		known = len(held.rows)
+	}
+	if known + len(cands) > COMPACT_HISTORY_MAX_ENTRIES {
+		return nil, false, nil
+	}
+	last_height := cands[len(cands) - 1].height
+	if int(last_height) >= len(idx.chain) {
+		return nil, false, Corruption.Bad_Record
+	}
+
+	fresh := make([dynamic]Resolved_History_Entry, context.temp_allocator)
+	fresh_spent := make([dynamic][SPENDS_KEY_LEN]byte, context.temp_allocator)
+	c_history_verify(idx, sh, cands[:], -1, &fresh, &fresh_spent) or_return
+	next := compact_history_extend(
+		held,
+		fresh[:],
+		fresh_spent[:],
+		last_key,
+		last_height,
+		idx.chain[last_height].hash,
+		idx.allocator if idx.compact_histories == nil else idx.compact_histories.allocator,
+	)
+	if next == nil {
+		return nil, false, nil
+	}
+	compact_history_put(idx.compact_histories, sh, next)
+	return next, true, nil
+}
+
+// c_history_resolved is the compact query_history_resolved: the main
+// body's verified rows, then the recent tier's exact entries.
+c_history_resolved :: proc(
+	idx: ^Index,
+	sh: [32]u8,
+	from_height: u32,
+	limit: int,
+	allocator := context.allocator,
+) -> (
+	out: []Resolved_History_Entry,
+	err: Error,
+) {
+	sh := sh
+	res := make([dynamic]Resolved_History_Entry, allocator)
+	defer if err != nil {delete(res)}
+
+	snap, remembered := c_history_snapshot(idx, sh) or_return
+	defer compact_history_release(snap)
+	if remembered {
+		if snap != nil {
+			for &r in snap.rows {
+				if r.entry.height < from_height {
+					continue
+				}
+				if limit >= 0 && len(res) >= limit {
+					break
+				}
+				append(&res, r)
+			}
+		}
+	} else {
+		// Too long to remember: verify only what this request asks for.
+		cands := make([dynamic]C_History_Cand, context.temp_allocator)
+		bucket := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits) or_return
+		it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator, sh[:8])
+		defer {
+			munin.iter_close(it)
+			free(it, context.temp_allocator)
+		}
+		seek: [12]byte
+		copy(seek[0:8], sh[:8])
+		put_u32be(seek[8:], from_height)
+		munin.iter_seek(it, seek[:]) or_return
+		for munin.iter_valid(it) {
+			key := munin.iter_key(it)
+			if !bytes.has_prefix(key, sh[:8]) {
+				break
+			}
+			h, txnum, dir, io := c_history_key_decode(key)
+			append(&cands, C_History_Cand{height = h, txnum = txnum, direction = dir, io_index = io})
+			munin.iter_next(it) or_return
+		}
+		c_history_verify(idx, sh, cands[:], limit, &res, nil) or_return
 	}
 
 	// --- recent tier: exact rows, appended in order ----------------------

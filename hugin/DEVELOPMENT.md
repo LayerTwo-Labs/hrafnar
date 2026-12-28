@@ -379,6 +379,7 @@ never change, or every use checks it against the chain.
 | cache | key | holds | why it cannot be stale |
 |---|---|---|---|
 | `block_cache.odin` | block hash | txids, tx offsets, merkle levels | keyed by the block's own hash; merkle root verified when built. Built for tier blocks, for merkle and block pages, and for a main-body block the second time a txid lookup misses it |
+| `compact_history.odin` | scripthash (compact indexes only) | the main body's verified rows with amounts and txids, the outputs those rows spend, the last candidate examined | the main body is immutable, so a verified row stays verified; usable only by a generation whose main body has the last candidate, and while the chain has that candidate's block. Candidates added later are verified on use and appended. 128 MB over two generations |
 | `addr_summary.odin` | scripthash | confirmed totals, last row counted | valid only while the chain has the block of the last row counted; newer rows are added on use |
 | `txloc_cache.odin` | txid | file, offset, length, height (main body, exact indexes) | carries the block hash; used only while the chain has that block at that height |
 | `prevout_cache.odin` | outpoint | value and script (scripts up to 42 bytes) | a txid commits to its outputs |

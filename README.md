@@ -641,9 +641,14 @@ seconds, which is what its figure shows.
 about a chain of 900,000, and one that fits in memory says nothing about a cold disk.
 One number that does reach further: on a synthetic chain with 900,000 headers, hrafnar's
 catch-up cycle for one new block takes about 0.12 s, of which about 65 ms is before the
-block is served. Compact indexes are not in the tables: their transaction and merkle
-requests run at the speeds above, their address queries much slower (around 22,000
-requests/second for a small address, a few hundred for a 290-entry history). For
+block is served. Compact indexes are not in the tables. Their transaction and merkle
+requests run at the speeds above. An address's history has to be verified against the
+chain the first time it is asked for, which is slow (about 10 ms for a 290-entry
+history, 100 ms for the 28,745-entry one); the verified history is then remembered, and
+repeat requests run at 115,000-120,000 requests/second for a small address, about
+100,000 for a 290-entry history or unspent list, and 30,000 for the busy address's
+balance. Every answer in the request sets was compared with the exact index's: all
+identical. For
 serving figures on mainnet, see [Status](#status).
 
 ## Configuration
@@ -661,7 +666,7 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;workers = 12                         ; build threads (default: core count)
 ;bucket_bits = 12                     ; keyspace partitions (default: by chain size, at most 4096)
 ;horizon = 100                        ; reorg horizon in blocks
-;compact = on                         ; ~3x smaller index, slower address queries
+;compact = on                         ; ~3x smaller index, slow first query per address
 ;rpc = 127.0.0.1:8332                 ; bitcoind RPC for mempool tracking
 ;rpc_cookie = ~/.bitcoin/.cookie      ; default: derived from datadir
 ;rpc_user = u                         ; alternative to the cookie
@@ -697,8 +702,11 @@ handled transparently.
 **Compact mode** (`compact = on`, chosen at build time): stores 8-byte key prefixes and
 verifies every query against the actual chain data, electrs-style. The index shrinks to
 roughly 0.3x the datadir (~210 GB for mainnet, vs ~495 exact); build scratch is
-unchanged. Address queries pay additional block reads, and deep-address scans get
-noticeably slower. The default exact index is the right choice unless disk is tight.
+unchanged. The first query for an address pays for reading its transactions out of the
+blocks — milliseconds for a few hundred history entries, longer for deep addresses —
+after which the daemon remembers the verified history (up to 128 MB of them) and only
+verifies what new blocks add. The default exact index is the right choice unless disk
+is tight.
 
 **One-shot commands:** `hrafnar index` runs just the bulk build (no serving);
 `hrafnar catchup` runs one catch-up cycle — useful from cron instead of a daemon.
@@ -828,8 +836,9 @@ Serving leans on a handful of caches, all shared from one index generation to th
 and none able to serve a stale answer: per-block transaction ids, offsets and merkle
 levels, keyed by block hash (up to 256 MB); per-address confirmed totals, checked
 against the chain on every use; transaction locations, checked the same way; previous
-outputs by outpoint, which a txid fixes for good (6 MB each for the last two); and the
-last few addresses each thread encoded. On a full chain the header DAG adds about
+outputs by outpoint, which a txid fixes for good (6 MB each for the last two); the
+last few addresses each thread encoded; and, on a compact index, each address's
+verified history (up to 128 MB). On a full chain the header DAG adds about
 220 MB to the daemon.
 
 ### Hot paths

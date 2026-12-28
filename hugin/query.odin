@@ -49,6 +49,9 @@ Index :: struct {
 	summaries: ^Addr_Summary_Cache,
 	prevouts:  ^Prevout_Cache, // may be nil: then nothing is remembered
 	txlocs:    ^Txloc_Cache, // likewise
+	// Verified main-body histories of a compact index
+	// (compact_history.odin); nil on an exact one.
+	compact_histories: ^Compact_History_Cache,
 }
 
 TXID_CACHE_GEN_CAP :: 1_000_000
@@ -162,6 +165,10 @@ index_adopt_txid_cache :: proc(new_idx: ^Index, old: ^Index) {
 		prevout_cache_release(new_idx.prevouts)
 		new_idx.prevouts = prevout_cache_retain(old.prevouts)
 	}
+	if old.compact_histories != nil && new_idx.compact_histories != nil && new_idx.compact_histories != old.compact_histories {
+		compact_history_cache_release(new_idx.compact_histories)
+		new_idx.compact_histories = compact_history_cache_retain(old.compact_histories)
+	}
 	if old.summaries != nil && new_idx.summaries != old.summaries {
 		addr_summary_cache_release(new_idx.summaries)
 		new_idx.summaries = addr_summary_cache_retain(old.summaries)
@@ -193,6 +200,9 @@ index_open :: proc(
 	idx.txid_cache_prev = make(map[u64][32]u8, allocator)
 	idx.block_txs = block_txs_cache_make(allocator)
 	idx.summaries = addr_summary_cache_make(allocator)
+	if cfg.compact {
+		idx.compact_histories = compact_history_cache_make(allocator)
+	}
 	idx.prevouts = prevout_cache_make(allocator)
 	idx.txlocs = txloc_cache_make(allocator)
 	idx.refs = 1
@@ -300,6 +310,7 @@ index_close :: proc(idx: ^Index) {
 	delete(idx.hash_index)
 	block_txs_cache_release(idx.block_txs)
 	addr_summary_cache_release(idx.summaries)
+	compact_history_cache_release(idx.compact_histories)
 	prevout_cache_release(idx.prevouts)
 	txloc_cache_release(idx.txlocs)
 	free(idx, idx.allocator)
@@ -692,12 +703,33 @@ query_utxos :: proc(
 		none_spent = sm.spent_count == 0
 	}
 
+	// A compact index knows which of the script's outputs the main body
+	// spends from verifying its history (compact_history.odin); only the
+	// recent tier is left to ask, and that is in memory.
+	snap: ^Compact_History
+	have_spent := false
+	if idx.compact {
+		snap, have_spent = c_history_snapshot(idx, sh) or_return
+	}
+	defer compact_history_release(snap)
+
 	key: [SPENDS_KEY_LEN]byte
 	for &r in resolved {
 		if r.entry.direction != DIRECTION_FUNDING {
 			continue
 		}
-		if !none_spent {
+		if have_spent {
+			copy(key[0:32], r.txid[:])
+			put_u32be(key[32:], r.entry.io_index)
+			if snap != nil && key in snap.spent {
+				continue
+			}
+			if idx.recent != nil {
+				if _, tier_spent := recent_lookup_spend(idx.recent, key); tier_spent {
+					continue
+				}
+			}
+		} else if !none_spent {
 			copy(key[0:32], r.txid[:])
 			put_u32be(key[32:], r.entry.io_index)
 			_, spent := spends_lookup(idx, key) or_return
