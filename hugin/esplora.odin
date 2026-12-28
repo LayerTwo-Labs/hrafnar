@@ -189,7 +189,8 @@ ea_prevout :: proc(
 		}
 		raw = craw
 	}
-	tx, consumed := tx_parse(raw, false)
+	// The txid is the key this was found by; hashing it again is wasted.
+	tx, consumed := tx_parse(raw, false, false)
 	if consumed == 0 {
 		return nil, 0, false
 	}
@@ -323,14 +324,13 @@ ea_status_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, height: u32, con
 		return
 	}
 	hdr := &ctx.idx.chain[height]
-	hb: [64]byte
-	fmt.sbprintf(
-		b,
-		`{{"confirmed":true,"block_height":%d,"block_hash":"%s","block_time":%d}}`,
-		height,
-		txid_to_hex(hdr.hash, hb[:]),
-		get_u32le(hdr.raw[68:72]),
-	)
+	strings.write_string(b, `{"confirmed":true,"block_height":`)
+	jw_uint(b, u64(height))
+	strings.write_string(b, `,"block_hash":"`)
+	jw_txid(b, hdr.hash)
+	strings.write_string(b, `","block_time":`)
+	jw_uint(b, u64(get_u32le(hdr.raw[68:72])))
+	strings.write_byte(b, '}')
 }
 
 // ea_tx_json emits the full decoded transaction, prevouts resolved.
@@ -339,21 +339,26 @@ ea_tx_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, raw: []byte, txid: [
 	// coinbase_position = true: tx_parse only recognises a coinbase when
 	// told one may be here, and this path has no block position to go by.
 	// The test itself (one input, null prevout) cannot match anything else.
-	tx, consumed := tx_parse(raw, true)
+	if inline_charge(INLINE_COST_TX_JSON) != nil {
+		strings.write_string(b, "{}") // discarded: the request is rerun on a worker
+		return
+	}
+	tx, consumed := tx_parse(raw, true, false) // the caller supplies the txid
 	if consumed == 0 {
 		strings.write_string(b, "{}")
 		return
 	}
-	hb: [64]byte
-	fmt.sbprintf(
-		b,
-		`{{"txid":"%s","version":%d,"locktime":%d,"size":%d,"weight":%d,`,
-		txid_to_hex(txid, hb[:]),
-		get_u32le(raw[0:4]),
-		get_u32le(raw[len(raw) - 4:]),
-		len(raw),
-		tx.weight,
-	)
+	strings.write_string(b, `{"txid":"`)
+	jw_txid(b, txid)
+	strings.write_string(b, `","version":`)
+	jw_uint(b, u64(get_u32le(raw[0:4])))
+	strings.write_string(b, `,"locktime":`)
+	jw_uint(b, u64(get_u32le(raw[len(raw) - 4:])))
+	strings.write_string(b, `,"size":`)
+	jw_uint(b, u64(len(raw)))
+	strings.write_string(b, `,"weight":`)
+	jw_uint(b, u64(tx.weight))
+	strings.write_byte(b, ',')
 
 	is_cb := tx.is_coinbase
 	in_sum, out_sum: u64
@@ -371,14 +376,13 @@ ea_tx_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, raw: []byte, txid: [
 		if !iok {break}
 		if !first {strings.write_byte(b, ',')}
 		first = false
-		fmt.sbprintf(
-			b,
-			`{{"txid":"%s","vout":%d,"is_coinbase":%v,"sequence":%d,"scriptsig":"`,
-			txid_to_hex(inp.prev_txid, hb[:]),
-			inp.vout,
-			is_cb,
-			inp.sequence,
-		)
+		strings.write_string(b, `{"txid":"`)
+		jw_txid(b, inp.prev_txid)
+		strings.write_string(b, `","vout":`)
+		jw_uint(b, u64(inp.vout))
+		strings.write_string(b, `,"is_coinbase":true,"sequence":` if is_cb else `,"is_coinbase":false,"sequence":`)
+		jw_uint(b, u64(inp.sequence))
+		strings.write_string(b, `,"scriptsig":"`)
 		e_hex_pub(b, inp.script)
 		strings.write_string(b, `","scriptsig_asm":"`)
 		ea_script_asm(b, inp.script)
@@ -417,7 +421,9 @@ ea_tx_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, raw: []byte, txid: [
 	if !is_cb && have_all && in_sum >= out_sum {
 		fee = in_sum - out_sum
 	}
-	fmt.sbprintf(b, `"fee":%d,"status":`, fee)
+	strings.write_string(b, `"fee":`)
+	jw_uint(b, fee)
+	strings.write_string(b, `,"status":`)
 	ea_status_json(b, ctx, height, confirmed)
 	strings.write_byte(b, '}')
 }
@@ -465,9 +471,13 @@ ea_spk_json :: proc(ctx: ^Electrum_Ctx, b: ^strings.Builder, spk: []byte, value:
 	strings.write_string(b, ea_script_type(spk))
 	strings.write_byte(b, '"')
 	if addr, aok := script_to_address(spk, ctx.idx.cfg.network, context.temp_allocator); aok {
-		fmt.sbprintf(b, `,"scriptpubkey_address":"%s"`, addr)
+		strings.write_string(b, `,"scriptpubkey_address":"`)
+		strings.write_string(b, addr)
+		strings.write_byte(b, '"')
 	}
-	fmt.sbprintf(b, `,"value":%d}}`, value)
+	strings.write_string(b, `,"value":`)
+	jw_uint(b, value)
+	strings.write_byte(b, '}')
 }
 
 @(private = "file")
@@ -550,10 +560,14 @@ ea_block_route :: proc(ctx: ^Electrum_Ctx, segs: []string, allocator: runtime_Al
 			}
 			start = s
 		}
-		ids, err := ea_block_txids(ctx, height)
+		// The block's entry says where each transaction starts, so a page
+		// reads its 25 straight from the block: no lookup by txid each.
+		be, err := block_txs_get(ctx.idx, height)
 		if err != nil {
 			return ea_text(500, fmt.tprintf("%v", err), allocator)
 		}
+		defer block_txs_release(be)
+		ids := be.txids
 		if start >= len(ids) && start != 0 {
 			return ea_text(404, "start index out of range", allocator)
 		}
@@ -564,12 +578,12 @@ ea_block_route :: proc(ctx: ^Electrum_Ctx, segs: []string, allocator: runtime_Al
 		page_scratch^ = make([dynamic]byte, context.temp_allocator)
 		for i in start ..< end {
 			if i > start {strings.write_byte(&b, ',')}
-			t, tfound, terr := ea_tx_load(ctx, ids[i], page_scratch)
-			if terr != nil || !tfound {
+			raw, rerr := block_txs_raw(ctx.idx, height, be, i, page_scratch)
+			if rerr != nil {
 				strings.write_string(&b, "null")
 				continue
 			}
-			ea_tx_json(&b, ctx, t.raw, ids[i], t.height, t.confirmed)
+			ea_tx_json(&b, ctx, raw, ids[i], height, true)
 		}
 		strings.write_byte(&b, ']')
 		return ea_json(&b, allocator)
@@ -620,28 +634,11 @@ ea_block_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, height: u32) {
 // ea_block_txids reads the block and collects every txid (cached walks).
 @(private = "file")
 ea_block_txids :: proc(ctx: ^Electrum_Ctx, height: u32) -> (ids: [][32]u8, err: Error) {
-	idx := ctx.idx
-	hdr := &idx.chain[height]
-	fi, fok := idx.file_index[hdr.file_no]
-	if !fok {
-		return nil, Corruption.Truncated
-	}
-	f := &idx.files[fi]
-	index_map_file(idx, f) or_return
-	deobf := make([dynamic]byte, context.temp_allocator)
-	block := blk_payload_bytes(f, hdr.offset, hdr.length, &deobf) or_return
-	out := make([dynamic][32]u8, 0, hdr.tx_count, context.temp_allocator)
-	it: Tx_Iter
-	tx_iter_init(&it, block) or_return
-	for {
-		tx, ok := tx_iter_next(&it)
-		if !ok {break}
-		append(&out, tx.txid)
-	}
-	if it.err != nil {
-		return nil, it.err
-	}
-	return out[:], nil
+	e := block_txs_get(ctx.idx, height) or_return
+	defer block_txs_release(e)
+	out := make([][32]u8, len(e.txids), context.temp_allocator)
+	copy(out, e.txids)
+	return out, nil
 }
 
 // ea_height_of_hash: linear-scan fallback with a lazily built map per
@@ -700,12 +697,25 @@ ea_addr_summary :: proc(ctx: ^Electrum_Ctx, sh: [32]u8, addr_str: string, alloca
 	if gcode, gmsg := ea_guard(ctx, sh); gcode != 0 {
 		return ea_text(gcode, gmsg, allocator)
 	}
-	entries, herr := query_history_resolved(ctx.idx, sh, 0, -1, context.temp_allocator)
-	if herr != nil {
-		return ea_text(500, fmt.tprintf("%v", herr), allocator)
-	}
 	fc, sc, txn: int
 	fs, ss: u64
+	entries: []Resolved_History_Entry
+	if !ctx.idx.compact {
+		// Counts and sums only: no transaction needs naming, and the
+		// totals are remembered between requests (addr_summary.odin).
+		sm, serr := addr_summary(ctx.idx, sh)
+		if serr != nil {
+			return ea_text(500, fmt.tprintf("%v", serr), allocator)
+		}
+		fc, sc, txn = sm.funded_count, sm.spent_count, sm.tx_count
+		fs, ss = sm.funded_sum, sm.spent_sum
+	} else {
+		herr: Error
+		entries, herr = query_history_resolved(ctx.idx, sh, 0, -1, context.temp_allocator)
+		if herr != nil {
+			return ea_text(500, fmt.tprintf("%v", herr), allocator)
+		}
+	}
 	last_txnum := u32(0xFFFFFFFF)
 	last_height := u32(0xFFFFFFFF)
 	for &r in entries {
@@ -865,7 +875,17 @@ ea_addr_txs :: proc(
 		// page cost what the deepest one costs: thousands of block reads to
 		// return 25 entries. Rows are ~53 bytes in sorted blocks; walking
 		// them is nothing by comparison.
-		entries, herr := ea_history_rows(ctx.idx, sh)
+		// The first page is the newest 25 transactions, and the summary
+		// knows the height they start at: read from there, not from the
+		// address's first row. (A later page still walks the rows; it has
+		// only a txid to go on.)
+		from: u32 = 0
+		if last_seen == "" && !ctx.idx.compact {
+			if sm, serr := addr_summary(ctx.idx, sh); serr == nil {
+				from = addr_summary_tail_from(&sm)
+			}
+		}
+		entries, herr := ea_history_rows(ctx.idx, sh, from)
 		if herr != nil {
 			return ea_text(500, fmt.tprintf("%v", herr), allocator)
 		}
@@ -932,6 +952,19 @@ ea_addr_txs :: proc(
 		page_scratch := new([dynamic]byte, context.temp_allocator)
 		page_scratch^ = make([dynamic]byte, context.temp_allocator)
 		for i := start; i >= 0 && emitted < ESPLORA_PAGE_TXS; i -= 1 {
+			// A block whose entry is cached gives the transaction's bytes
+			// by position; otherwise it is found by txid as before.
+			if be := block_txs_peek(ctx.idx, uniq[i].height); be != nil {
+				raw, rerr := block_txs_raw(ctx.idx, uniq[i].height, be, int(uniq[i].txnum), page_scratch)
+				if rerr == nil {
+					if !first {strings.write_byte(&b, ',')}
+					first = false
+					ea_tx_json(&b, ctx, raw, be.txids[uniq[i].txnum], uniq[i].height, true)
+					emitted += 1
+				}
+				block_txs_release(be)
+				if rerr == nil {continue}
+			}
 			txid, rerr := resolve_txid_at(ctx.idx, uniq[i].height, uniq[i].txnum)
 			if rerr != nil {
 				continue
@@ -954,9 +987,9 @@ ea_addr_txs :: proc(
 // resolved walk instead. This endpoint returned 500 on every compact index
 // until it did — and it is the one wallets page through to sync.
 @(private = "file")
-ea_history_rows :: proc(idx: ^Index, sh: [32]u8) -> (entries: []History_Entry, err: Error) {
+ea_history_rows :: proc(idx: ^Index, sh: [32]u8, from_height: u32 = 0) -> (entries: []History_Entry, err: Error) {
 	if !idx.compact {
-		return query_history(idx, sh, 0, -1, context.temp_allocator)
+		return query_history(idx, sh, from_height, -1, context.temp_allocator)
 	}
 	resolved := query_history_resolved(idx, sh, 0, -1, context.temp_allocator) or_return
 	out := make([]History_Entry, len(resolved), context.temp_allocator)

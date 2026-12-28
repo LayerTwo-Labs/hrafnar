@@ -1,5 +1,7 @@
 package hugin
 
+import "base:runtime"
+
 // blk*.dat discovery, mmap, and record framing.
 //
 // A blk file is a bare concatenation of records:
@@ -122,7 +124,12 @@ blk_payload_bytes :: proc(
 	if !f.xored {
 		return src, nil
 	}
-	resize(buf, int(length))
+	// Every byte is written by the decode: growing the buffer need not
+	// clear it first.
+	non_zero_resize(buf, int(length))
+	if len(buf) != int(length) {
+		return nil, os.Error(runtime.Allocator_Error.Out_Of_Memory)
+	}
 	blk_xor(buf[:], src, f.key, offset)
 	return buf[:], nil
 }

@@ -605,8 +605,22 @@ daemon_run :: proc(
 				cfg.query_workers,
 			)
 			es.pool = pool
+			es.max_conns = cfg.max_connections
+			// News from the runners wakes this loop instead of waiting
+			// for its next tick.
+			sync.mutex_lock(&cu_runner.mu)
+			cu_runner.wake = nbio.current_thread_event_loop()
+			sync.mutex_unlock(&cu_runner.mu)
+			if mp_ptr != nil {
+				sync.mutex_lock(&mp_runner.mu)
+				mp_runner.wake = nbio.current_thread_event_loop()
+				sync.mutex_unlock(&mp_runner.mu)
+			}
 			pool.fault_injection = cfg.debug_fault_injection
-			log.infof("hrafnar: %d query workers", cfg.query_workers)
+			pool.inline = true
+			es.loop = nbio.current_thread_event_loop()
+			electrum_shards_start(&es, cfg.io_threads - 1, &slot)
+			log.infof("hrafnar: %d query workers, %d I/O threads", cfg.query_workers, len(es.shards) + 1)
 			if cfg.electrum {
 				if eserr := electrum_listen(&es, cfg.electrum_bind); eserr != nil {
 					log.errorf("hrafnar: electrum listener failed: %v", eserr)
@@ -624,11 +638,21 @@ daemon_run :: proc(
 	// loop, which used to skip it and leave query workers running against
 	// an index slot that was then emptied.
 	defer if es_active {
+		// The runners outlive the event loop: stop them reaching for it.
+		sync.mutex_lock(&cu_runner.mu)
+		cu_runner.wake = nil
+		sync.mutex_unlock(&cu_runner.mu)
+		if mp_ptr != nil {
+			sync.mutex_lock(&mp_runner.mu)
+			mp_runner.wake = nil
+			sync.mutex_unlock(&mp_runner.mu)
+		}
 		// Close the listener, let workers finish, apply their leftovers,
 		// then give in-flight nbio operations a few ticks to complete.
 		electrum_stop(&es)
 		if es.pool != nil {
 			electrum_pool_stop(es.pool)
+			electrum_shards_join(&es)
 			electrum_pool_drain(&es)
 		}
 		for _ in 0 ..< 5 {
@@ -640,6 +664,7 @@ daemon_run :: proc(
 		electrum_server_destroy(&es)
 	}
 
+	unix_polled := time.Time{}
 	for !daemon_should_stop(stop) {
 		if es_active {
 			// The nbio tick serves Electrum connections and paces the
@@ -650,7 +675,15 @@ daemon_run :: proc(
 			fd     = fd,
 			events = {.IN},
 		}
-		n := posix.poll(&pfd, 1, 0 if es_active else 1000)
+		// The CLI's socket is looked at every few milliseconds, not on
+		// every turn. Under load this loop turns once per handful of
+		// requests, and the poll on each turn was over a third of all the
+		// time the I/O thread spent — the ceiling on requests per second.
+		n: i32 = 0
+		if !es_active || time.since(unix_polled) >= UNIX_POLL_INTERVAL {
+			unix_polled = time.now()
+			n = posix.poll(&pfd, 1, 0 if es_active else 1000)
+		}
 		if n > 0 && .IN in pfd.revents {
 			conn := posix.accept(fd, nil, nil)
 			if conn >= 0 {
@@ -796,6 +829,7 @@ serve_connection :: proc(idx: ^Index, mp: ^Mempool, conn: posix.FD) {
 }
 
 UNIX_REQUEST_TIMEOUT_SECONDS :: 5
+UNIX_POLL_INTERVAL :: 5 * time.Millisecond
 
 // unix_read_request reads the one request line of a query-socket
 // connection into buf. The socket gets receive and send timeouts first: a

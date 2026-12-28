@@ -43,7 +43,74 @@ Recent_Tier :: struct {
 	// of them freed until the catch-up ended — tens of GB across a long
 	// catch-up, and the reason the daemon was OOM-killed.
 	sort_buf:  [dynamic]byte,
+	// Bytes of recent.log this in-memory state accounts for. A tier kept
+	// across catch-up cycles is only reused while the file is still
+	// exactly that long (recent_matches_log).
+	log_bytes: i64,
+	// Where each two-byte key prefix starts in its keyspace (Row_Dir).
+	dir_history: Row_Dir,
+	dir_txloc:   Row_Dir,
+	dir_spends:  Row_Dir,
 	allocator: runtime.Allocator,
+}
+
+// Row_Dir narrows a search of sorted rows to the rows sharing the key's
+// first two bytes. Keys here start with a hash, so that is a handful of
+// rows out of hundreds of thousands: a lookup touches two or three cache
+// lines instead of the eighteen a plain binary search of the tier did —
+// and every transaction and outpoint lookup tries the tier first.
+//
+// A directory describes rows of one exact length. Searches check that and
+// fall back to the whole range, so a directory that was not rebuilt after
+// a change costs time, never a wrong answer.
+Row_Dir :: struct {
+	rows_len: int, // len(rows) this was built for
+	first:    []u32, // 65537: first[p] = index of the first row whose prefix is >= p
+}
+
+@(private = "file")
+row_dir_build :: proc(d: ^Row_Dir, rows: []byte, row_size: int, allocator: runtime.Allocator) {
+	if d.first == nil {
+		d.first = make([]u32, 65537, allocator)
+		if d.first == nil {
+			d.rows_len = -1
+			return
+		}
+	}
+	n := len(rows) / row_size
+	next := 0
+	for r in 0 ..< n {
+		p := int(rows[r * row_size]) << 8 | int(rows[r * row_size + 1])
+		for next <= p {
+			d.first[next] = u32(r)
+			next += 1
+		}
+	}
+	for next <= 65536 {
+		d.first[next] = u32(n)
+		next += 1
+	}
+	d.rows_len = len(rows)
+}
+
+// rows_lower_bound: the index of the first row whose key is not less than
+// key.
+rows_lower_bound :: proc(rows: []byte, row_size, key_len: int, key: []byte, dir: ^Row_Dir = nil) -> int {
+	lo, hi := 0, len(rows) / row_size
+	if dir != nil && dir.first != nil && dir.rows_len == len(rows) && len(key) >= 2 && row_size >= 2 {
+		p := int(key[0]) << 8 | int(key[1])
+		lo, hi = int(dir.first[p]), int(dir.first[p + 1])
+	}
+	for lo < hi {
+		mid := (lo + hi) / 2
+		mk := rows[mid * row_size:mid * row_size + key_len]
+		if bytes.compare(mk, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // recent_open loads the tier from recent.log.
@@ -103,8 +170,14 @@ recent_open :: proc(
 				dups,
 			)
 			recent_write_log(dir, kept[:]) or_return
+			rt.log_bytes = i64(len(kept))
 		}
 	}
+	// Replay sorted the whole tier at once; appends from here on sort one
+	// block's rows and merge them in, so the scratch need not stay the
+	// size of a keyspace.
+	delete(rt.sort_buf)
+	rt.sort_buf = make([dynamic]byte, allocator)
 
 	if read_only {
 		return rt, nil
@@ -127,6 +200,9 @@ recent_close :: proc(rt: ^Recent_Tier) {
 	delete(rt.txloc)
 	delete(rt.spends)
 	delete(rt.sort_buf)
+	delete(rt.dir_history.first, rt.allocator)
+	delete(rt.dir_txloc.first, rt.allocator)
+	delete(rt.dir_spends.first, rt.allocator)
 	delete(rt.dir, rt.allocator)
 	free(rt, rt.allocator)
 }
@@ -200,6 +276,7 @@ recent_replay :: proc(
 	if good > 0 {
 		recent_resort(rt)
 	}
+	rt.log_bytes = i64(pos)
 	if pos < len(data) && repair {
 		log.warnf(
 			"hugin: recent.log torn at byte %d (%d good records), truncating",
@@ -262,18 +339,14 @@ recent_resort :: proc(rt: ^Recent_Tier) {
 	radix_sort_rows(rt.history[:], HISTORY_ROW_SIZE, HISTORY_KEY_LEN, rt.sort_buf[:len(rt.history)])
 	radix_sort_rows(rt.txloc[:], TXLOC_ROW_SIZE, TXLOC_KEY_LEN, rt.sort_buf[:len(rt.txloc)])
 	radix_sort_rows(rt.spends[:], SPENDS_ROW_SIZE, SPENDS_KEY_LEN, rt.sort_buf[:len(rt.spends)])
+	recent_build_dirs(rt)
 }
 
-// recent_resort_txloc sorts ONLY the txloc keyspace. During a multi-block
-// catch-up that is the only one queried (spend resolution looks up
-// transactions), so history and spends can be sorted once at the end
-// instead of once per block.
 @(private = "file")
-recent_resort_txloc :: proc(rt: ^Recent_Tier) {
-	if len(rt.sort_buf) < len(rt.txloc) {
-		resize(&rt.sort_buf, len(rt.txloc))
-	}
-	radix_sort_rows(rt.txloc[:], TXLOC_ROW_SIZE, TXLOC_KEY_LEN, rt.sort_buf[:len(rt.txloc)])
+recent_build_dirs :: proc(rt: ^Recent_Tier) {
+	row_dir_build(&rt.dir_history, rt.history[:], HISTORY_ROW_SIZE, rt.allocator)
+	row_dir_build(&rt.dir_txloc, rt.txloc[:], TXLOC_ROW_SIZE, rt.allocator)
+	row_dir_build(&rt.dir_spends, rt.spends[:], SPENDS_ROW_SIZE, rt.allocator)
 }
 
 // recent_tip returns the tier's highest block, ok=false when empty.
@@ -293,8 +366,7 @@ recent_append_block :: proc(
 	hash: [32]u8,
 	h_rows: []byte, // history rows, any order
 	t_rows: []byte, // txloc rows
-	s_rows: []byte, // spends rows,
-	full_resort := true, // false during a bulk catch-up: only txloc is queried
+	s_rows: []byte, // spends rows
 ) -> (
 	err: Error,
 ) {
@@ -335,22 +407,109 @@ recent_append_block :: proc(
 
 	write_full(rt.log_f, rec[:]) or_return
 	os.sync(rt.log_f) or_return
+	rt.log_bytes += i64(len(rec))
 
+	// The tier's rows are sorted and stay sorted: the block's own rows are
+	// sorted (a few thousand) and merged in, one pass of moves over each
+	// keyspace. Re-sorting the whole tier for every block was most of the
+	// time between a block arriving and subscribers hearing of it.
 	append(&rt.blocks, Recent_Block{height = height, hash = hash, n_history = nh, n_txloc = nt, n_spends = ns})
-	append(&rt.history, ..h_rows)
-	append(&rt.txloc, ..t_rows)
-	append(&rt.spends, ..s_rows)
-	if full_resort {
-		recent_resort(rt)
-	} else {
-		// Bulk catch-up: only txloc is read back (spend resolution looks up
-		// transactions from earlier in the same batch). Sorting history and
-		// spends too, once per block over a tier that grows all the way
-		// through the catch-up, is quadratic work for no reader. The caller
-		// must call recent_resort once when the batch is done.
-		recent_resort_txloc(rt)
-	}
+	rows_merge_in(&rt.history, h_rows, HISTORY_ROW_SIZE, HISTORY_KEY_LEN, &rt.sort_buf)
+	rows_merge_in(&rt.txloc, t_rows, TXLOC_ROW_SIZE, TXLOC_KEY_LEN, &rt.sort_buf)
+	rows_merge_in(&rt.spends, s_rows, SPENDS_ROW_SIZE, SPENDS_KEY_LEN, &rt.sort_buf)
+	recent_build_dirs(rt)
 	return nil
+}
+
+// rows_merge_in adds rows (any order) to a sorted row array, keeping it
+// sorted. Rows equal on the key keep their order of arrival, as the stable
+// sort this replaces kept it. scratch is reused across calls.
+rows_merge_in :: proc(dst: ^[dynamic]byte, add: []byte, row_size, key_len: int, scratch: ^[dynamic]byte) {
+	if len(add) == 0 {
+		return
+	}
+	// Sort the newcomers in scratch: first half holds them, second half is
+	// the sort's own workspace.
+	if len(scratch) < 2 * len(add) {
+		resize(scratch, 2 * len(add))
+	}
+	fresh := scratch[:len(add)]
+	copy(fresh, add)
+	radix_sort_rows(fresh, row_size, key_len, scratch[len(add):2 * len(add)])
+
+	old_n := len(dst) / row_size
+	add_n := len(add) / row_size
+	resize(dst, len(dst) + len(add))
+	rows := dst[:]
+
+	// From the back: each newcomer goes after every existing row whose key
+	// is not greater, and the existing rows above it slide up by the
+	// number of newcomers still to place.
+	hi := old_n // existing rows [0, hi) are not yet moved
+	for j := add_n - 1; j >= 0; j -= 1 {
+		key := fresh[j * row_size:j * row_size + key_len]
+		lo, top := 0, hi
+		for lo < top {
+			mid := (lo + top) / 2
+			if bytes.compare(rows[mid * row_size:mid * row_size + key_len], key) <= 0 {
+				lo = mid + 1
+			} else {
+				top = mid
+			}
+		}
+		// Existing rows [lo, hi) are greater than the newcomer.
+		if lo < hi {
+			copy(rows[(lo + j + 1) * row_size:(hi + j + 1) * row_size], rows[lo * row_size:hi * row_size])
+		}
+		copy(rows[(lo + j) * row_size:(lo + j + 1) * row_size], fresh[j * row_size:(j + 1) * row_size])
+		hi = lo
+	}
+}
+
+// recent_matches_log reports whether recent.log is still exactly the file
+// this tier was loaded from and has appended to.
+recent_matches_log :: proc(rt: ^Recent_Tier) -> bool {
+	if rt == nil || rt.log_f == nil {
+		return false
+	}
+	path := fmt.tprintf("%s/%s", rt.dir, RECENT_LOG_NAME)
+	fi, serr := os.stat(path, context.temp_allocator)
+	return serr == nil && fi.size == rt.log_bytes
+}
+
+// recent_clone copies the tier's in-memory state for a reader. The copy
+// has no log handle: it is what a read-only recent_open of the same log
+// would have produced, without reading and sorting the log again.
+recent_clone :: proc(rt: ^Recent_Tier, allocator := context.allocator) -> (out: ^Recent_Tier, err: Error) {
+	out = new(Recent_Tier, allocator)
+	out.allocator = allocator
+	perr: runtime.Allocator_Error
+	out.dir, perr = clone_string(rt.dir, allocator)
+	if perr != nil {
+		free(out, allocator)
+		return nil, os.Error(perr)
+	}
+	out.blocks = make([dynamic]Recent_Block, len(rt.blocks), allocator)
+	// Not zeroed first: every byte is overwritten by the copy below, and
+	// clearing tens of megabytes only to do so was half the cost.
+	out.history = bytes_uninitialized(len(rt.history), allocator)
+	out.txloc = bytes_uninitialized(len(rt.txloc), allocator)
+	out.spends = bytes_uninitialized(len(rt.spends), allocator)
+	out.sort_buf = make([dynamic]byte, allocator)
+	if len(out.blocks) != len(rt.blocks) ||
+	   len(out.history) != len(rt.history) ||
+	   len(out.txloc) != len(rt.txloc) ||
+	   len(out.spends) != len(rt.spends) {
+		recent_close(out)
+		return nil, os.Error(runtime.Allocator_Error.Out_Of_Memory)
+	}
+	copy(out.blocks[:], rt.blocks[:])
+	copy(out.history[:], rt.history[:])
+	copy(out.txloc[:], rt.txloc[:])
+	copy(out.spends[:], rt.spends[:])
+	out.log_bytes = rt.log_bytes
+	recent_build_dirs(out)
+	return out, nil
 }
 
 // recent_truncate_above discards every block above fork_height, rewriting
@@ -591,18 +750,9 @@ recent_collect_below :: proc(
 // Queries against the tier's sorted rows.
 
 @(private = "file")
-sorted_rows_find :: proc(rows: []byte, row_size, key_len: int, key: []byte) -> (value: []byte, found: bool) {
+sorted_rows_find :: proc(rows: []byte, row_size, key_len: int, key: []byte, dir: ^Row_Dir = nil) -> (value: []byte, found: bool) {
 	n := len(rows) / row_size
-	lo, hi := 0, n
-	for lo < hi {
-		mid := (lo + hi) / 2
-		mk := rows[mid * row_size:mid * row_size + key_len]
-		if bytes.compare(mk, key) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
+	lo := rows_lower_bound(rows, row_size, key_len, key, dir)
 	if lo < n {
 		row := rows[lo * row_size:(lo + 1) * row_size]
 		if bytes.compare(row[:key_len], key) == 0 {
@@ -615,7 +765,7 @@ sorted_rows_find :: proc(rows: []byte, row_size, key_len: int, key: []byte) -> (
 // recent_lookup_txloc finds a txid in the tier.
 recent_lookup_txloc :: proc(rt: ^Recent_Tier, txid: [32]u8) -> (loc: Txloc_Value, found: bool) {
 	txid := txid
-	v, ok := sorted_rows_find(rt.txloc[:], TXLOC_ROW_SIZE, TXLOC_KEY_LEN, txid[:])
+	v, ok := sorted_rows_find(rt.txloc[:], TXLOC_ROW_SIZE, TXLOC_KEY_LEN, txid[:], &rt.dir_txloc)
 	if !ok {
 		return {}, false
 	}
@@ -625,7 +775,7 @@ recent_lookup_txloc :: proc(rt: ^Recent_Tier, txid: [32]u8) -> (loc: Txloc_Value
 // recent_lookup_spend finds an outpoint spend in the tier.
 recent_lookup_spend :: proc(rt: ^Recent_Tier, key: [SPENDS_KEY_LEN]byte) -> (spend: Spend_Value, found: bool) {
 	key := key
-	v, ok := sorted_rows_find(rt.spends[:], SPENDS_ROW_SIZE, SPENDS_KEY_LEN, key[:])
+	v, ok := sorted_rows_find(rt.spends[:], SPENDS_ROW_SIZE, SPENDS_KEY_LEN, key[:], &rt.dir_spends)
 	if !ok {
 		return {}, false
 	}
@@ -654,19 +804,10 @@ recent_history_source :: proc(cur: ^Recent_Cursor) -> munin.Iter_Source {
 @(private = "file")
 recent_src_seek :: proc(user: rawptr, key: []byte) {
 	cur := cast(^Recent_Cursor)user
+	// The key sought may be shorter than a row's key (a scripthash alone);
+	// compare over what was given, as before.
 	rows := cur.rt.history[:]
-	n := len(rows) / HISTORY_ROW_SIZE
-	lo, hi := 0, n
-	for lo < hi {
-		mid := (lo + hi) / 2
-		mk := rows[mid * HISTORY_ROW_SIZE:mid * HISTORY_ROW_SIZE + HISTORY_KEY_LEN]
-		if bytes.compare(mk, key) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	cur.pos = lo
+	cur.pos = rows_lower_bound(rows, HISTORY_ROW_SIZE, HISTORY_KEY_LEN, key, &cur.rt.dir_history)
 }
 
 @(private = "file")
@@ -715,4 +856,18 @@ recent_write_log :: proc(dir: string, frames: []byte) -> (err: Error) {
 	os.rename(tmp, path) or_return
 	dir_sync(dir) or_return
 	return nil
+}
+
+// bytes_uninitialized makes a dynamic byte array of length n whose contents
+// are unspecified; the caller must write all of it. Length 0 on failure.
+@(private = "file")
+bytes_uninitialized :: proc(n: int, allocator: runtime.Allocator) -> [dynamic]byte {
+	if n <= 0 {
+		return make([dynamic]byte, allocator)
+	}
+	data, aerr := runtime.mem_alloc_non_zeroed(n, 16, allocator)
+	if aerr != nil || len(data) < n {
+		return make([dynamic]byte, allocator)
+	}
+	return transmute([dynamic]byte)runtime.Raw_Dynamic_Array{data = raw_data(data), len = n, cap = n, allocator = allocator}
 }

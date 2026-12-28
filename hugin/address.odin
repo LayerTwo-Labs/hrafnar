@@ -194,6 +194,11 @@ BECH32_CHARSET :: "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 @(private = "file")
 BECH32M_CONST :: u32(0x2bc830a3)
 
+// The checksum generator's contribution for each value of the running
+// checksum's top five bits (the five generator words, combined).
+@(private = "file", rodata)
+BECH32_GEN_BY_TOP := [32]u32{0x00000000, 0x3b6a57b2, 0x26508e6d, 0x1d3ad9df, 0x1ea119fa, 0x25cb4e48, 0x38f19797, 0x039bc025, 0x3d4233dd, 0x0628646f, 0x1b12bdb0, 0x2078ea02, 0x23e32a27, 0x18897d95, 0x05b3a44a, 0x3ed9f3f8, 0x2a1462b3, 0x117e3501, 0x0c44ecde, 0x372ebb6c, 0x34b57b49, 0x0fdf2cfb, 0x12e5f524, 0x298fa296, 0x1756516e, 0x2c3c06dc, 0x3106df03, 0x0a6c88b1, 0x09f74894, 0x329d1f26, 0x2fa7c6f9, 0x14cd914b}
+
 @(private = "file")
 bech32_polymod :: proc(values: []byte) -> u32 {
 	GEN := [5]u32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
@@ -405,49 +410,73 @@ base58check_encode :: proc(version: byte, payload: []byte, allocator := context.
 // bech32_encode encodes a segwit address: bech32 for v0, bech32m for v1+.
 @(private = "file")
 bech32_encode :: proc(hrp: string, witver: int, prog: []byte, allocator := context.allocator) -> string {
+	// Fixed buffers and a running checksum: this runs for every output of
+	// every transaction rendered. A witness program is at most 40 bytes
+	// (65 five-bit groups with the version) and a prefix a few characters.
+	if len(prog) > 40 || len(hrp) > 16 {
+		return ""
+	}
+	GEN := &BECH32_GEN_BY_TOP
+	chk := u32(1)
+	step :: #force_inline proc "contextless" (chk: u32, v: byte, gen: ^[32]u32) -> u32 #no_bounds_check {
+		return (chk & 0x1ffffff) << 5 ~ u32(v) ~ gen[chk >> 25]
+	}
+
 	// Convert program from 8-bit to 5-bit groups.
-	data := make([dynamic]byte, 0, 1 + (len(prog) * 8 + 4) / 5, context.temp_allocator)
-	append(&data, byte(witver))
+	data: [72]byte
+	nd := 0
+	data[nd] = byte(witver)
+	nd += 1
 	acc := 0
 	bits := 0
 	for b in prog {
-		acc = acc << 8 | int(b)
+		acc = (acc << 8 | int(b)) & 0xFFF
 		bits += 8
 		for bits >= 5 {
 			bits -= 5
-			append(&data, byte(acc >> uint(bits) & 31))
+			data[nd] = byte(acc >> uint(bits) & 31)
+			nd += 1
 		}
 	}
 	if bits > 0 {
-		append(&data, byte(acc << uint(5 - bits) & 31))
+		data[nd] = byte(acc << uint(5 - bits) & 31)
+		nd += 1
 	}
 
-	// Checksum over expanded hrp + data.
-	values := make([dynamic]byte, 0, len(hrp) * 2 + 1 + len(data) + 6, context.temp_allocator)
-	for c in hrp {
-		append(&values, byte(c) >> 5)
+	// Checksum over expanded hrp + data + six zeros.
+	for i in 0 ..< len(hrp) {
+		chk = step(chk, hrp[i] >> 5, GEN)
 	}
-	append(&values, 0)
-	for c in hrp {
-		append(&values, byte(c) & 31)
+	chk = step(chk, 0, GEN)
+	for i in 0 ..< len(hrp) {
+		chk = step(chk, hrp[i] & 31, GEN)
 	}
-	append(&values, ..data[:])
+	for d in data[:nd] {
+		chk = step(chk, d, GEN)
+	}
 	for _ in 0 ..< 6 {
-		append(&values, 0)
+		chk = step(chk, 0, GEN)
 	}
 	CONST_M :: 0x2bc830a3
 	const_v: u32 = 1 if witver == 0 else CONST_M
-	polymod := bech32_polymod(values[:]) ~ const_v
+	polymod := chk ~ const_v
 
 	CHARSET := BECH32_CHARSET
-	out := make([dynamic]byte, 0, len(hrp) + 1 + len(data) + 6, allocator)
-	append(&out, hrp)
-	append(&out, '1')
-	for d in data {
-		append(&out, CHARSET[d])
+	out := make([]byte, len(hrp) + 1 + nd + 6, allocator)
+	if out == nil {
+		return ""
+	}
+	copy(out, hrp)
+	at := len(hrp)
+	out[at] = '1'
+	at += 1
+	for d in data[:nd] {
+		out[at] = CHARSET[d]
+		at += 1
 	}
 	for i in 0 ..< 6 {
-		append(&out, CHARSET[polymod >> uint(5 * (5 - i)) & 31])
+		out[at] = CHARSET[polymod >> uint(5 * (5 - i)) & 31]
+		at += 1
 	}
-	return string(out[:])
+	return string(out)
 }

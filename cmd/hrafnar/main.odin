@@ -116,6 +116,8 @@ main :: proc() {
 	file_esplora_bind: string
 	file_query_workers := -1
 	file_cache_mb := -1
+	file_max_connections := -1
+	file_io_threads := -1
 	if config_found {
 		fc, cerr := hugin.config_file_load(config_path)
 		if cerr != nil {
@@ -147,6 +149,8 @@ main :: proc() {
 		if fc.esplora_bind != "" {file_esplora_bind = strings.clone(fc.esplora_bind)}
 		file_query_workers = fc.query_workers
 		file_cache_mb = fc.cache_mb
+		file_max_connections = fc.max_connections
+		file_io_threads = fc.io_threads
 	}
 
 	if ferr := flags.parse(&opt, os.args[2:], .Unix); ferr != nil {
@@ -215,6 +219,12 @@ main :: proc() {
 	cfg.compact = file_compact == 1
 	cfg.esplora = file_esplora == 1
 	cfg.esplora_bind = file_esplora_bind
+	if file_io_threads > 0 {
+		cfg.io_threads = file_io_threads
+	}
+	if file_max_connections > 0 {
+		cfg.max_connections = file_max_connections
+	}
 	if file_cache_mb > 0 {
 		cfg.cache_bytes = min(file_cache_mb, 1 << 20) << 20
 	}

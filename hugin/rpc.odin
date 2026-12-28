@@ -285,6 +285,10 @@ rpc_result :: proc(envelope: json.Value) -> json.Value {
 
 @(private = "file")
 rpc_http_post :: proc(rc: ^Rpc_Client, body: string) -> (status: int, resp: []byte, err: Error) {
+	// Never from an I/O thread: the node answers when it answers.
+	if cerr := inline_refuse(); cerr != nil {
+		return 0, nil, cerr
+	}
 	sock, derr := net.dial_tcp(rc.endpoint)
 	if derr != nil {
 		return 0, nil, os.Error(os.General_Error.Not_Exist)

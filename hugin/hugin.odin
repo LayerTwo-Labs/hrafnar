@@ -34,6 +34,7 @@ Usage_Error :: enum {
 	Rpc_Unavailable, // bitcoind's JSON-RPC did not answer (down, busy, or auth failed)
 	Index_Locked, // another process holds the index's writer lock
 	Cancelled, // stop signal received mid-operation; every store is crash-safe
+	Deferred, // too much work for an I/O thread; the request is rerun on a worker (inline.odin)
 }
 
 Error :: union {
@@ -177,6 +178,8 @@ Config :: struct {
 	esplora_bind: string, // default 127.0.0.1:3000
 	debug_fault_injection: bool, // tests only: honour the deliberate worker-fault request
 	query_workers: int, // threads executing queries; default half the cores (min 4)
+	io_threads:    int, // event loops reading requests and writing responses; default half the cores less one (1..4)
+	max_connections: int, // Electrum and Esplora clients together; 0 = 5000
 	// Block cache per database handle, in bytes; 0 = Munin's default
 	// (256 MiB). There are three databases, and the daemon holds two sets
 	// of handles (serving, and catch-up while a cycle runs) — briefly
@@ -184,14 +187,19 @@ Config :: struct {
 	cache_bytes:   int,
 }
 
+BUCKET_BITS_DEFAULT :: 12
+
 config_fill_defaults :: proc(cfg: Config) -> (out: Config) {
 	out = cfg
-	if out.bucket_bits == 0 {out.bucket_bits = 12}
+	if out.bucket_bits == 0 {out.bucket_bits = BUCKET_BITS_DEFAULT}
 	if out.horizon == 0 {out.horizon = 100}
 	if out.promote_batch == 0 {out.promote_batch = PROMOTE_BATCH_DEFAULT}
 	if out.electrum_bind == "" {out.electrum_bind = "127.0.0.1:50001"}
 	if out.electrum_max_history == 0 {out.electrum_max_history = 5000}
 	if out.esplora_bind == "" {out.esplora_bind = "127.0.0.1:3000"}
+	if out.io_threads == 0 {
+		out.io_threads = clamp(os.get_processor_core_count() / 2 - 1, 1, 4)
+	}
 	if out.query_workers == 0 {
 		// Queries are short and I/O-bound; half the cores keeps plenty of
 		// headroom for the indexing, mempool, and I/O threads.

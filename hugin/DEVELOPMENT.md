@@ -145,7 +145,7 @@ Answers "everything that ever touched this address."
 
 **Value, 8 bytes:** amount in satoshis, `u64` LE. Always positive; `direction` carries the sign.
 
-Munin config: `filter_prefix_len = 32` (8 on a compact index, in all three keyspaces), `key_only = false`, `bucket_bits = 12`.
+Munin config: `filter_prefix_len = 32` (8 on a compact index, in all three keyspaces), `key_only = false`, `bucket_bits = 12` (fewer on a small chain: the build picks about 16 MiB of block data per bucket when the count is not configured, and catch-up reads the count from the index's manifests).
 
 Big-endian on height and txnum is what makes a prefix scan return history in chronological
 order for free.

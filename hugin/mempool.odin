@@ -11,6 +11,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
+import "core:nbio"
 import "core:mem"
 import "core:thread"
 import "core:time"
@@ -712,6 +713,7 @@ Mempool_Runner :: struct {
 	mu:        sync.Mutex, // guards the fields below
 	touched:   map[[32]u8]struct {}, // accumulated for the serve loop
 	dirty:     bool, // something changed since the loop last looked
+	wake:      ^nbio.Event_Loop, // serve loop to wake on news; set and cleared under mu
 	allocator: runtime.Allocator,
 	thread:    ^thread.Thread,
 }
@@ -819,6 +821,9 @@ mempool_runner_main :: proc(t: ^thread.Thread) {
 				r.touched[sh] = {}
 			}
 			r.dirty = true
+			if r.wake != nil {
+				nbio.wake_up(r.wake)
+			}
 			sync.mutex_unlock(&r.mu)
 		}
 		free_all(context.temp_allocator)

@@ -28,7 +28,8 @@ import "core:time"
 
 ELECTRUM_PROTOCOL :: "1.4"
 ELECTRUM_MAX_BUFFER :: 8 << 20 // per-connection request buffer cap (broadcasts can be MBs)
-ELECTRUM_MAX_CONNS :: 250
+ELECTRUM_MAX_CONNS :: 5000 // default for Config.max_connections (both protocols together)
+ELECTRUM_ACCEPT_BURST :: 256 // connections taken per wake-up of a listener
 ELECTRUM_SEND_TIMEOUT :: 30 // seconds; a client that won't read gets dropped
 ELECTRUM_IDLE_TIMEOUT :: 10 // minutes without a request (wallets ping every ~minute)
 // Per-connection bounds. Without them one client could make the daemon hold
@@ -110,6 +111,8 @@ Electrum_Ctx :: struct {
 // mempool sync), and a stalled loop thread stops ALL I/O — responses stop
 // being written and clients time out. Handlers that call out MUST drop it.
 e_mp_suspend :: proc(ctx: ^Electrum_Ctx) {
+	// Only a call to the node follows this; an I/O thread makes none.
+	_ = inline_refuse()
 	if ctx.mp != nil && ctx.mp_locked {
 		sync.rw_mutex_shared_unlock(&ctx.mp.lock)
 		ctx.mp_locked = false
@@ -127,6 +130,7 @@ Electrum_Server :: struct {
 	ctx:          ^Electrum_Ctx,
 	sock:         nbio.TCP_Socket,
 	conns:        int,
+	max_conns:    int, // 0: ELECTRUM_MAX_CONNS
 	stopping:     bool,
 	started:      bool, // sockets live (electrum_start ran); false in handler-only tests
 	allocator:    runtime.Allocator,
@@ -141,6 +145,19 @@ Electrum_Server :: struct {
 	esplora_on:   bool,
 	electrum_on:  bool,
 	h_conns:      map[^H_Conn]struct {},
+
+	// Work finished by the pool for THIS loop: workers append, the loop
+	// thread takes it in electrum_pool_drain.
+	loop:         ^nbio.Event_Loop, // nil: the pool's (single-loop servers and tests)
+	done_mu:      sync.Mutex,
+	done:         [dynamic]E_Done,
+	done_alloc:   runtime.Allocator, // what owns the strings in `done`
+	wake_pending: bool, // atomic: a wake-up for `done` is already on its way
+
+	// The other event loops connections are spread over (electrum_shards_start);
+	// empty on a single-loop server and on a shard itself.
+	shards:       [dynamic]^E_Shard,
+	shard_next:   int,
 }
 
 // electrum_server_init prepares subscription state without touching
@@ -153,6 +170,7 @@ electrum_server_init :: proc(srv: ^Electrum_Server, ctx: ^Electrum_Ctx, allocato
 	srv.status_cache = make(map[[32]u8]string, allocator)
 	srv.status_seq = make(map[[32]u8]u64, allocator)
 	srv.h_conns = make(map[^H_Conn]struct {}, allocator)
+	srv.done = make([dynamic]E_Done, allocator)
 }
 
 // electrum_server_destroy frees every connection and the subscription
@@ -188,6 +206,15 @@ electrum_server_destroy :: proc(srv: ^Electrum_Server) {
 	}
 	delete(srv.status_cache)
 	delete(srv.status_seq)
+	// Results nobody drained (a server torn down without a last drain).
+	for &d in srv.done {
+		delete(d.resp, srv.done_alloc)
+		for &a in d.actions {
+			delete(a.status, srv.done_alloc)
+		}
+		delete(d.actions)
+	}
+	delete(srv.done)
 }
 
 // electrum_start binds and begins accepting. The current thread must have
@@ -228,6 +255,9 @@ electrum_listen :: proc(srv: ^Electrum_Server, bind: string) -> (err: Error) {
 
 electrum_stop :: proc(srv: ^Electrum_Server) {
 	srv.stopping = true
+	for sh in srv.shards {
+		e_shard_post(sh, E_Shard_Msg{kind = .Stop_Accepting})
+	}
 	if srv.electrum_on {
 		nbio.close(srv.sock)
 	}
@@ -285,10 +315,44 @@ e_on_accept :: proc(op: ^nbio.Operation, srv: ^Electrum_Server) {
 		}
 		return
 	}
-	client := op.accept.client
+	e_adopt(srv, op.accept.client)
+	// Take what else is waiting now. One connection per turn of the event
+	// loop let a burst of connects overflow the kernel's listen queue
+	// (128 entries on macOS by default) and the rest were refused.
+	for _ in 0 ..< ELECTRUM_ACCEPT_BURST {
+		client := accept_waiting(srv.sock) or_break
+		e_adopt(srv, client)
+	}
 	nbio.accept_poly(srv.sock, srv, e_on_accept)
+}
 
-	if srv.conns >= ELECTRUM_MAX_CONNS {
+// accept_waiting takes one already-queued connection from a listener
+// without waiting, prepared the way nbio prepares the ones it accepts.
+@(private = "file")
+accept_waiting :: proc(listener: nbio.TCP_Socket) -> (client: nbio.TCP_Socket, ok: bool) {
+	c, _, aerr := net.accept_tcp(listener)
+	if aerr != nil {
+		return {}, false // nothing waiting (or a failure the armed accept will report)
+	}
+	if net.set_blocking(c, false) != nil {
+		net.close(c)
+		return {}, false
+	}
+	return c, true
+}
+
+@(private = "file")
+server_max_conns :: proc(srv: ^Electrum_Server) -> int {
+	return srv.max_conns if srv.max_conns > 0 else ELECTRUM_MAX_CONNS
+}
+
+@(private = "file")
+e_adopt :: proc(srv: ^Electrum_Server, client: nbio.TCP_Socket) {
+	if sh := e_shard_pick(srv); sh != nil {
+		e_shard_post(sh, E_Shard_Msg{kind = .Electrum_Conn, sock = client})
+		return
+	}
+	if srv.conns >= server_max_conns(srv) {
 		nbio.close(client)
 		return
 	}
@@ -354,7 +418,9 @@ e_process_inbuf :: proc(conn: ^E_Conn) {
 		consumed += nl + 1
 		if len(line) > 0 {
 			if conn.srv.pool != nil {
-				e_dispatch_line(conn, line)
+				if !e_try_inline(conn, line) {
+					e_dispatch_line(conn, line)
+				}
 			} else {
 				// Inline fallback (no pool): apply actions immediately.
 				acts := make([dynamic]E_Sub_Action, context.temp_allocator)
@@ -738,16 +804,15 @@ e_dispatch :: proc(
 					continue
 				}
 			}
-			hb: [64]byte
-			fmt.sbprintf(
-				&b,
-				`%s{{"tx_hash":"%s","tx_pos":%d,"height":%d,"value":%d}}`,
-				"" if first else ",",
-				txid_to_hex(u.txid, hb[:]),
-				u.vout,
-				u.height,
-				u.amount,
-			)
+			strings.write_string(&b, `{"tx_hash":"` if first else `,{"tx_hash":"`)
+			jw_txid(&b, u.txid)
+			strings.write_string(&b, `","tx_pos":`)
+			jw_uint(&b, u64(u.vout))
+			strings.write_string(&b, `,"height":`)
+			jw_uint(&b, u64(u.height))
+			strings.write_string(&b, `,"value":`)
+			jw_uint(&b, u.amount)
+			strings.write_byte(&b, '}')
 			first = false
 		}
 		if ctx.mp != nil {
@@ -1022,14 +1087,11 @@ e_confirmed_history :: proc(ctx: ^Electrum_Ctx, sh: [32]u8, b: ^strings.Builder,
 		if have_last && r.txid == last {continue}
 		last = r.txid
 		have_last = true
-		hb: [64]byte
-		fmt.sbprintf(
-			b,
-			`%s{{"tx_hash":"%s","height":%d}}`,
-			"" if first^ else ",",
-			txid_to_hex(r.txid, hb[:]),
-			r.entry.height,
-		)
+		strings.write_string(b, `{"tx_hash":"` if first^ else `,{"tx_hash":"`)
+		jw_txid(b, r.txid)
+		strings.write_string(b, `","height":`)
+		jw_uint(b, u64(r.entry.height))
+		strings.write_byte(b, '}')
 		first^ = false
 	}
 	return nil
@@ -1099,10 +1161,10 @@ E_Pool :: struct {
 	head:     int,
 	shutdown: bool,
 
-	done_mu: sync.Mutex,
-	done:    [dynamic]E_Done,
-
 	threads: [dynamic]^thread.Thread,
+	// Set by the daemon: cheap requests are answered on the I/O thread
+	// that read them (inline.odin). Off in pools built by tests.
+	inline:  bool,
 	// Bumped on the loop thread each time changes are announced to
 	// subscribers; workers stamp subscribe results with it.
 	epoch:   u64, // atomic
@@ -1124,6 +1186,7 @@ E_Job :: struct {
 	status_job:  bool,
 	sh:          [32]u8,
 	seq:         u64,
+	srv:         ^Electrum_Server, // status job: the loop that asked
 }
 
 E_Done :: struct {
@@ -1187,26 +1250,17 @@ e_fault_complete :: proc(pool: ^E_Pool, job: ^E_Job) {
 		job.line, job.http_method, job.http_body = "", "", ""
 	}
 	if job.status_job {
-		sync.mutex_lock(&pool.done_mu)
-		append(&pool.done, E_Done{status_job = true, sh = job.sh, seq = job.seq, failed = true})
-		sync.mutex_unlock(&pool.done_mu)
-		nbio.wake_up(pool.loop)
+		e_post_done(pool, job.srv, E_Done{status_job = true, sh = job.sh, seq = job.seq, failed = true})
 	} else if job.hconn != nil {
 		resp, _ := clone_string("internal error", pool.allocator)
-		sync.mutex_lock(&pool.done_mu)
-		append(&pool.done, E_Done{hconn = job.hconn, status = 500, ctype = "text/plain", resp = resp})
-		sync.mutex_unlock(&pool.done_mu)
-		nbio.wake_up(pool.loop)
+		e_post_done(pool, job.hconn.srv, E_Done{hconn = job.hconn, status = 500, ctype = "text/plain", resp = resp})
 	} else if job.conn != nil {
 		resp, _ := clone_string(
 			`{"jsonrpc":"2.0","error":{"code":-32603,"message":"internal server error"},"id":null}` + "\n",
 			pool.allocator,
 		)
 		actions := make([dynamic]E_Sub_Action, pool.allocator)
-		sync.mutex_lock(&pool.done_mu)
-		append(&pool.done, E_Done{conn = job.conn, resp = resp, actions = actions})
-		sync.mutex_unlock(&pool.done_mu)
-		nbio.wake_up(pool.loop)
+		e_post_done(pool, job.conn.srv, E_Done{conn = job.conn, resp = resp, actions = actions})
 	} else {
 		posix.close(job.unix_fd)
 	}
@@ -1233,7 +1287,6 @@ electrum_pool_start :: proc(
 	pool.loop = loop
 	pool.allocator = allocator
 	pool.jobs = make([dynamic]E_Job, allocator)
-	pool.done = make([dynamic]E_Done, allocator)
 	pool.threads = make([dynamic]^thread.Thread, allocator)
 	n_workers := workers if workers > 0 else ELECTRUM_WORKERS
 	for _ in 0 ..< max(n_workers, 1) {
@@ -1261,10 +1314,6 @@ electrum_pool_stop :: proc(pool: ^E_Pool) {
 		if j.line != "" {delete(j.line, pool.allocator)}
 	}
 	delete(pool.jobs)
-	for &d in pool.done {
-		e_done_free(pool, &d)
-	}
-	delete(pool.done)
 }
 
 @(private = "file")
@@ -1283,6 +1332,79 @@ electrum_pool_submit_unix :: proc(pool: ^E_Pool, fd: posix.FD) {
 	append(&pool.jobs, E_Job{unix_fd = fd})
 	sync.mutex_unlock(&pool.mu)
 	sync.sema_post(&pool.sem)
+}
+
+// e_try_inline answers a request on this I/O thread if it turns out to be
+// cheap (inline.odin). False: nothing was done, hand it to the pool.
+@(private = "file")
+e_try_inline :: proc(conn: ^E_Conn, line: string) -> bool {
+	srv := conn.srv
+	pool := srv.pool
+	// Order: a request must not overtake one a worker still holds.
+	if !pool.inline || !srv.started || conn.busy || len(conn.pending) > 0 {
+		return false
+	}
+	// A subscription registers state when it completes; computing it here
+	// and again on a worker would be work done twice.
+	if strings.contains(line, ".subscribe") || (pool.fault_injection && line == "__hrafnar_fault_injection__") {
+		return false
+	}
+	// Never wait here for the mempool's writer.
+	if pool.mp != nil && !sync.rw_mutex_try_shared_lock(&pool.mp.lock) {
+		return false
+	}
+	ctx := Electrum_Ctx {
+		mp          = pool.mp,
+		rc          = pool.rc,
+		banner      = pool.banner,
+		version     = pool.version,
+		max_history = pool.max_history,
+		epoch       = sync.atomic_load(&pool.epoch),
+		mp_locked   = pool.mp != nil,
+	}
+	idx := index_slot_get(pool.slot)
+	if idx == nil || idx.compact {
+		if idx != nil {index_release(idx)}
+		if ctx.mp_locked {sync.rw_mutex_shared_unlock(&pool.mp.lock)}
+		return false
+	}
+	ctx.idx = idx
+
+	// The same fault containment a worker has: a handler that panics
+	// costs this request, not the daemon.
+	rec: Worker_Recover
+	rec.pool = pool
+	rec.ctx = &ctx
+	rec.idx = idx
+	context.user_ptr = &rec
+	context.assertion_failure_proc = worker_fault_handler
+	rec.active = true
+	if libc.setjmp(&rec.jb) != 0 {
+		inline_end()
+		if rec.ctx.mp_locked && pool.mp != nil {
+			sync.rw_mutex_shared_unlock(&pool.mp.lock)
+		}
+		index_release(rec.idx)
+		append(&conn.outq, `{"jsonrpc":"2.0","error":{"code":-32603,"message":"internal server error"},"id":null}` + "\n")
+		return true
+	}
+	actions := make([dynamic]E_Sub_Action, context.temp_allocator)
+	inline_begin()
+	resp := electrum_handle(&ctx, line, context.temp_allocator, &actions)
+	spent := inline_end()
+	rec.active = false
+	if ctx.mp_locked {
+		sync.rw_mutex_shared_unlock(&pool.mp.lock)
+		ctx.mp_locked = false
+	}
+	index_release(idx)
+	if spent || len(actions) > 0 {
+		return false
+	}
+	if !conn.overflow {
+		append(&conn.outq, resp)
+	}
+	return true
 }
 
 @(private = "file")
@@ -1389,10 +1511,7 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			} else if !empty {
 				d.resp, _ = clone_string(status, pool.allocator)
 			}
-			sync.mutex_lock(&pool.done_mu)
-			append(&pool.done, d)
-			sync.mutex_unlock(&pool.done_mu)
-			nbio.wake_up(pool.loop)
+			e_post_done(pool, job.srv, d)
 		} else if job.hconn != nil {
 			ctx := Electrum_Ctx {
 				mp          = pool.mp,
@@ -1423,10 +1542,7 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			delete(job.line, pool.allocator)
 			delete(job.http_method, pool.allocator)
 			delete(job.http_body, pool.allocator)
-			sync.mutex_lock(&pool.done_mu)
-			append(&pool.done, E_Done{hconn = job.hconn, status = st, ctype = ct, resp = resp})
-			sync.mutex_unlock(&pool.done_mu)
-			nbio.wake_up(pool.loop)
+			e_post_done(pool, job.hconn.srv, E_Done{hconn = job.hconn, status = st, ctype = ct, resp = resp})
 		} else if job.conn == nil {
 			// Same discipline as the other two kinds of job: nothing is
 			// held while waiting on the client, the mempool lock is taken
@@ -1485,12 +1601,24 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			rec.active = false
 			delete(job.line, pool.allocator)
 
-			sync.mutex_lock(&pool.done_mu)
-			append(&pool.done, E_Done{conn = job.conn, resp = resp, actions = actions})
-			sync.mutex_unlock(&pool.done_mu)
-			nbio.wake_up(pool.loop)
+			e_post_done(pool, job.conn.srv, E_Done{conn = job.conn, resp = resp, actions = actions})
 		}
 		free_all(context.temp_allocator)
+	}
+}
+
+// e_post_done hands a finished job back to the loop that owns its
+// connection. One wake-up covers every result appended before the loop
+// next drains: under load that is many, and a wake-up is a system call on
+// both sides.
+@(private = "file")
+e_post_done :: proc(pool: ^E_Pool, srv: ^Electrum_Server, d: E_Done) {
+	sync.mutex_lock(&srv.done_mu)
+	srv.done_alloc = pool.allocator
+	append(&srv.done, d)
+	sync.mutex_unlock(&srv.done_mu)
+	if !sync.atomic_exchange(&srv.wake_pending, true) {
+		nbio.wake_up(srv.loop if srv.loop != nil else pool.loop)
 	}
 }
 
@@ -1503,12 +1631,15 @@ electrum_pool_drain :: proc(srv: ^Electrum_Server) {
 		return
 	}
 	local := make([dynamic]E_Done, context.temp_allocator)
-	sync.mutex_lock(&pool.done_mu)
-	for &d in pool.done {
+	// Cleared BEFORE the list is taken: a result appended after the take
+	// then finds the flag down and sends its own wake-up.
+	sync.atomic_store(&srv.wake_pending, false)
+	sync.mutex_lock(&srv.done_mu)
+	for &d in srv.done {
 		append(&local, d)
 	}
-	clear(&pool.done)
-	sync.mutex_unlock(&pool.done_mu)
+	clear(&srv.done)
+	sync.mutex_unlock(&srv.done_mu)
 
 	for &d in local {
 		if d.status_job {
@@ -1643,6 +1774,16 @@ e_cache_status :: proc(srv: ^Electrum_Server, sh: [32]u8, status: string) {
 // electrum_notify recomputes status for touched subscribed scripthashes
 // (or all of them after a reorg) and pushes to their subscribers.
 electrum_notify :: proc(srv: ^Electrum_Server, touched: ^map[[32]u8]struct {}, all := false) {
+	for sh in srv.shards {
+		msg := E_Shard_Msg{kind = .Notify, all = all}
+		if touched != nil && !all {
+			msg.touched = make(map[[32]u8]struct {}, len(touched^), sh.srv.allocator)
+			for k in touched^ {
+				msg.touched[k] = {}
+			}
+		}
+		e_shard_post(sh, msg)
+	}
 	// Counted even with no subscribers: a subscribe being computed on a
 	// worker right now is not in srv.subs yet (see electrum_apply_actions).
 	if srv.pool != nil {
@@ -1663,14 +1804,14 @@ electrum_notify :: proc(srv: ^Electrum_Server, touched: ^map[[32]u8]struct {}, a
 		if all {
 			for sh in srv.subs {
 				srv.status_seq_next += 1
-				append(&pool.jobs, E_Job{status_job = true, sh = sh, seq = srv.status_seq_next})
+				append(&pool.jobs, E_Job{status_job = true, sh = sh, seq = srv.status_seq_next, srv = srv})
 				n += 1
 			}
 		} else if touched != nil {
 			for sh in touched^ {
 				if sh in srv.subs {
 					srv.status_seq_next += 1
-					append(&pool.jobs, E_Job{status_job = true, sh = sh, seq = srv.status_seq_next})
+					append(&pool.jobs, E_Job{status_job = true, sh = sh, seq = srv.status_seq_next, srv = srv})
 					n += 1
 				}
 			}
@@ -1777,6 +1918,9 @@ e_status_push :: proc(srv: ^Electrum_Server, sh: [32]u8, status: string, empty: 
 // electrum_notify_headers pushes the new tip header to every
 // headers.subscribe subscriber.
 electrum_notify_headers :: proc(srv: ^Electrum_Server) {
+	for sh in srv.shards {
+		e_shard_post(sh, E_Shard_Msg{kind = .Notify_Headers})
+	}
 	tip := index_tip_height(srv.ctx.idx)
 	if tip < 0 {
 		return
@@ -1866,10 +2010,17 @@ e_is_hex_pub :: proc(s: string) -> bool {
 
 @(private = "file")
 e_hex :: proc(b: ^strings.Builder, data: []byte) {
+	// One growth of the buffer, then plain stores: a call per digit made
+	// hex the largest single cost of rendering a transaction.
 	HEXD := "0123456789abcdef"
-	for by in data {
-		strings.write_byte(b, HEXD[by >> 4])
-		strings.write_byte(b, HEXD[by & 0xF])
+	at := len(b.buf)
+	if resize(&b.buf, at + 2 * len(data)) != nil {
+		return
+	}
+	out := b.buf[at:]
+	#no_bounds_check for by, i in data {
+		out[2 * i] = HEXD[by >> 4]
+		out[2 * i + 1] = HEXD[by & 0xF]
 	}
 }
 
@@ -1960,9 +2111,21 @@ h_on_accept :: proc(op: ^nbio.Operation, srv: ^Electrum_Server) {
 		}
 		return
 	}
-	client := op.accept.client
+	h_adopt(srv, op.accept.client)
+	for _ in 0 ..< ELECTRUM_ACCEPT_BURST {
+		client := accept_waiting(srv.esplora_sock) or_break
+		h_adopt(srv, client)
+	}
 	nbio.accept_poly(srv.esplora_sock, srv, h_on_accept)
-	if srv.conns >= ELECTRUM_MAX_CONNS {
+}
+
+@(private = "file")
+h_adopt :: proc(srv: ^Electrum_Server, client: nbio.TCP_Socket) {
+	if sh := e_shard_pick(srv); sh != nil {
+		e_shard_post(sh, E_Shard_Msg{kind = .Http_Conn, sock = client})
+		return
+	}
+	if srv.conns >= server_max_conns(srv) {
 		nbio.close(client)
 		return
 	}
@@ -2071,6 +2234,15 @@ h_try_dispatch :: proc(conn: ^H_Conn) {
 		h_close(conn)
 		return
 	}
+	if pool.inline && method == "GET" {
+		if st, ct, resp, ok := h_try_inline(conn, target); ok {
+			rest := len(conn.inbuf) - total
+			copy(conn.inbuf[:rest], conn.inbuf[total:])
+			resize(&conn.inbuf, rest)
+			h_respond(conn, st, ct, resp)
+			return
+		}
+	}
 	m, _ := clone_string(method, pool.allocator)
 	p, _ := clone_string(target, pool.allocator)
 	bd, _ := clone_string(body, pool.allocator)
@@ -2096,9 +2268,74 @@ h_complete :: proc(srv: ^Electrum_Server, d: ^E_Done) {
 		h_maybe_free(conn)
 		return
 	}
+	h_respond(conn, d.status, d.ctype, d.resp)
+}
+
+// h_try_inline answers a GET on this I/O thread if it turns out to be
+// cheap (inline.odin). ok=false: nothing was done, hand it to the pool.
+@(private = "file")
+h_try_inline :: proc(conn: ^H_Conn, target: string) -> (status: int, ctype: string, resp: string, ok: bool) {
+	pool := conn.srv.pool
+	if !conn.srv.started {
+		return
+	}
+	if pool.mp != nil && !sync.rw_mutex_try_shared_lock(&pool.mp.lock) {
+		return
+	}
+	ctx := Electrum_Ctx {
+		mp          = pool.mp,
+		rc          = pool.rc,
+		banner      = pool.banner,
+		version     = pool.version,
+		max_history = pool.max_history,
+		mp_locked   = pool.mp != nil,
+	}
+	idx := index_slot_get(pool.slot)
+	if idx == nil || idx.compact {
+		if idx != nil {index_release(idx)}
+		if ctx.mp_locked {sync.rw_mutex_shared_unlock(&pool.mp.lock)}
+		return
+	}
+	ctx.idx = idx
+	path, _ := clone_string(target, context.temp_allocator)
+
+	rec: Worker_Recover
+	rec.pool = pool
+	rec.ctx = &ctx
+	rec.idx = idx
+	context.user_ptr = &rec
+	context.assertion_failure_proc = worker_fault_handler
+	rec.active = true
+	if libc.setjmp(&rec.jb) != 0 {
+		inline_end()
+		if rec.ctx.mp_locked && pool.mp != nil {
+			sync.rw_mutex_shared_unlock(&pool.mp.lock)
+		}
+		index_release(rec.idx)
+		return 500, "text/plain", "internal error", true
+	}
+	inline_begin()
+	st, ct, body := esplora_handle(&ctx, "GET", path, "", context.temp_allocator)
+	spent := inline_end()
+	rec.active = false
+	if ctx.mp_locked {
+		sync.rw_mutex_shared_unlock(&pool.mp.lock)
+		ctx.mp_locked = false
+	}
+	index_release(idx)
+	if spent {
+		return
+	}
+	return st, ct, body, true
+}
+
+// h_respond queues one HTTP response and moves on to the next request the
+// connection has buffered.
+@(private = "file")
+h_respond :: proc(conn: ^H_Conn, status: int, ctype: string, resp: string) {
 	b := strings.builder_make(context.temp_allocator)
 	reason := "OK"
-	switch d.status {
+	switch status {
 	case 400:
 		reason = "Bad Request"
 	case 404:
@@ -2111,13 +2348,13 @@ h_complete :: proc(srv: ^Electrum_Server, d: ^E_Done) {
 	fmt.sbprintf(
 		&b,
 		"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n",
-		d.status,
+		status,
 		reason,
-		d.ctype,
-		len(d.resp),
+		ctype,
+		len(resp),
 	)
 	append(&conn.outq, strings.to_string(b))
-	append(&conn.outq, d.resp)
+	append(&conn.outq, resp)
 	conn.busy = false
 	h_flush(conn)
 	h_try_dispatch(conn) // pipelined request may already be buffered
@@ -2179,4 +2416,222 @@ h_maybe_free :: proc(conn: ^H_Conn) {
 	delete(conn.outq)
 	delete(conn.inflight)
 	free(conn, conn.srv.allocator)
+}
+
+// ---------------------------------------------------------------------------
+// I/O shards.
+//
+// One event loop reads every request and writes every response, and at
+// ~11 microseconds of system calls per request that one thread was the
+// ceiling on requests per second whatever the workers could do. Shards are
+// further loops, each on its own thread with its own connections and
+// subscription tables — a whole Electrum_Server, so nothing in the
+// connection code is shared or locked. The first server keeps the
+// listeners and deals accepted sockets out in turn; the worker pool, the
+// index slot and the mempool are common to all.
+
+E_Shard_Msg_Kind :: enum {
+	Electrum_Conn,
+	Http_Conn,
+	Notify,
+	Notify_Headers,
+	Stop_Accepting,
+}
+
+E_Shard_Msg :: struct {
+	kind:    E_Shard_Msg_Kind,
+	sock:    nbio.TCP_Socket,
+	touched: map[[32]u8]struct {}, // owned (Notify)
+	all:     bool,
+}
+
+E_Shard :: struct {
+	srv:      Electrum_Server,
+	ctx:      Electrum_Ctx,
+	slot:     ^Index_Slot,
+	thread:   ^thread.Thread,
+	inbox_mu: sync.Mutex,
+	inbox:    [dynamic]E_Shard_Msg,
+	ready:    sync.Sema,
+	failed:   bool, // no event loop: the thread exited at once
+	stop:     bool, // atomic
+}
+
+// electrum_shards_start adds n event loops to srv. Call once, on srv's
+// thread, after its pool is set and before it listens.
+electrum_shards_start :: proc(srv: ^Electrum_Server, n: int, slot: ^Index_Slot) {
+	if n <= 0 || srv.pool == nil {
+		return
+	}
+	srv.shards = make([dynamic]^E_Shard, srv.allocator)
+	share := (server_max_conns(srv) + n) / (n + 1)
+	for _ in 0 ..< n {
+		sh := new(E_Shard, srv.allocator)
+		sh.slot = slot
+		sh.ctx = srv.ctx^
+		sh.ctx.idx = nil // taken from the slot for as long as it is used
+		electrum_server_init(&sh.srv, &sh.ctx, srv.allocator)
+		sh.srv.pool = srv.pool
+		sh.srv.started = true
+		sh.srv.max_conns = share
+		sh.inbox = make([dynamic]E_Shard_Msg, srv.allocator)
+		sh.thread = thread.create(e_shard_main)
+		sh.thread.data = sh
+		sh.thread.init_context = context
+		thread.start(sh.thread)
+		sync.sema_wait(&sh.ready)
+		if sh.failed {
+			thread.join(sh.thread)
+			thread.destroy(sh.thread)
+			delete(sh.inbox)
+			electrum_server_destroy(&sh.srv)
+			free(sh, srv.allocator)
+			log.warnf("hrafnar: could not start an extra I/O thread; continuing with %d", len(srv.shards) + 1)
+			break
+		}
+		append(&srv.shards, sh)
+	}
+	if len(srv.shards) > 0 {
+		srv.max_conns = share
+	}
+}
+
+// electrum_shards_join stops the extra loops and frees them. The worker
+// pool must already be stopped: its results are what the loops wait for.
+electrum_shards_join :: proc(srv: ^Electrum_Server) {
+	for sh in srv.shards {
+		sync.atomic_store(&sh.stop, true)
+		nbio.wake_up(sh.srv.loop)
+	}
+	for sh in srv.shards {
+		thread.join(sh.thread)
+		thread.destroy(sh.thread)
+		for &m in sh.inbox {
+			e_shard_msg_discard(&m)
+		}
+		delete(sh.inbox)
+		free(sh, srv.allocator)
+	}
+	delete(srv.shards)
+	srv.shards = nil
+}
+
+@(private = "file")
+e_shard_msg_discard :: proc(m: ^E_Shard_Msg) {
+	#partial switch m.kind {
+	case .Electrum_Conn, .Http_Conn:
+		net.close(m.sock)
+	case .Notify:
+		delete(m.touched)
+	}
+}
+
+// The loop the next accepted connection goes to; nil means this one.
+@(private = "file")
+e_shard_pick :: proc(srv: ^Electrum_Server) -> ^E_Shard {
+	if len(srv.shards) == 0 {
+		return nil
+	}
+	i := srv.shard_next
+	srv.shard_next = (srv.shard_next + 1) % (len(srv.shards) + 1)
+	if i == len(srv.shards) {
+		return nil
+	}
+	return srv.shards[i]
+}
+
+@(private = "file")
+e_shard_post :: proc(sh: ^E_Shard, msg: E_Shard_Msg) {
+	sync.mutex_lock(&sh.inbox_mu)
+	append(&sh.inbox, msg)
+	sync.mutex_unlock(&sh.inbox_mu)
+	nbio.wake_up(sh.srv.loop)
+}
+
+@(private = "file")
+e_shard_main :: proc(t: ^thread.Thread) {
+	sh := (^E_Shard)(t.data)
+	srv := &sh.srv
+	if aerr := nbio.acquire_thread_event_loop(); aerr != nil {
+		sh.failed = true
+		sync.sema_post(&sh.ready)
+		return
+	}
+	defer nbio.release_thread_event_loop()
+	srv.loop = nbio.current_thread_event_loop()
+
+	temp_data: runtime.Default_Temp_Allocator
+	runtime.default_temp_allocator_init(&temp_data, runtime.DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE, context.allocator)
+	defer runtime.default_temp_allocator_destroy(&temp_data)
+	context.temp_allocator = runtime.default_temp_allocator(&temp_data)
+	sync.sema_post(&sh.ready)
+
+	msgs := make([dynamic]E_Shard_Msg, srv.allocator)
+	defer delete(msgs)
+	for !sync.atomic_load(&sh.stop) {
+		nbio.tick(200 * time.Millisecond)
+		e_shard_turn(sh, &msgs)
+		free_all(context.temp_allocator)
+	}
+	// The pool is stopped: take what it left, let operations in flight
+	// finish, then free every connection.
+	e_shard_turn(sh, &msgs)
+	for _ in 0 ..< 5 {
+		nbio.tick(20 * time.Millisecond)
+	}
+	electrum_server_destroy(srv)
+}
+
+// One pass over what other threads left for this loop: new connections,
+// announcements, finished requests.
+@(private = "file")
+e_shard_turn :: proc(sh: ^E_Shard, msgs: ^[dynamic]E_Shard_Msg) {
+	srv := &sh.srv
+	clear(msgs)
+	sync.mutex_lock(&sh.inbox_mu)
+	append(msgs, ..sh.inbox[:])
+	clear(&sh.inbox)
+	sync.mutex_unlock(&sh.inbox_mu)
+
+	// Announcements and subscription changes read the index; hold the
+	// current generation for the length of this pass only.
+	idx := index_slot_get(sh.slot)
+	sh.ctx.idx = idx
+	defer {
+		sh.ctx.idx = nil
+		if idx != nil {
+			index_release(idx)
+		}
+	}
+
+	for &m in msgs {
+		switch m.kind {
+		case .Electrum_Conn:
+			if srv.stopping {
+				net.close(m.sock)
+			} else {
+				e_adopt(srv, m.sock)
+			}
+		case .Http_Conn:
+			if srv.stopping {
+				net.close(m.sock)
+			} else {
+				h_adopt(srv, m.sock)
+			}
+		case .Notify:
+			if idx != nil {
+				electrum_notify(srv, &m.touched if !m.all else nil, m.all)
+			}
+			delete(m.touched)
+		case .Notify_Headers:
+			if idx != nil {
+				electrum_notify_headers(srv)
+			}
+		case .Stop_Accepting:
+			srv.stopping = true
+		}
+	}
+	if idx != nil {
+		electrum_pool_drain(srv)
+	}
 }

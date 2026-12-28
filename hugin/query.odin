@@ -41,6 +41,12 @@ Index :: struct {
 	// cached txid can never go stale.
 	txid_cache:      map[u64][32]u8,
 	txid_cache_prev: map[u64][32]u8,
+
+	// Per-block txids, offsets and merkle levels (block_cache.odin),
+	// shared with the generations before and after this one.
+	block_txs: ^Block_Txs_Cache,
+	// Per-scripthash confirmed totals (addr_summary.odin), shared likewise.
+	summaries: ^Addr_Summary_Cache,
 }
 
 TXID_CACHE_GEN_CAP :: 1_000_000
@@ -48,6 +54,10 @@ TXID_CACHE_GEN_CAP :: 1_000_000
 txid_cache_get :: proc(idx: ^Index, height, txnum: u32) -> (txid: [32]u8, hit: bool) {
 	sync.mutex_lock(&idx.txid_cache_mu)
 	defer sync.mutex_unlock(&idx.txid_cache_mu)
+	return txid_cache_get_locked(idx, height, txnum)
+}
+
+txid_cache_get_locked :: proc(idx: ^Index, height, txnum: u32) -> (txid: [32]u8, hit: bool) {
 	key := u64(height) << 32 | u64(txnum)
 	if id, ok := idx.txid_cache[key]; ok {
 		return id, true
@@ -132,17 +142,44 @@ index_adopt_txid_cache :: proc(new_idx: ^Index, old: ^Index) {
 	new_idx.txid_cache = cur
 	new_idx.txid_cache_prev = prev
 	sync.mutex_unlock(&new_idx.txid_cache_mu)
+
+	// The per-block cache is keyed by block hash, so both generations can
+	// go on using the same one. new_idx is not published yet: nothing
+	// else reads this field.
+	if old.block_txs != nil && new_idx.block_txs != old.block_txs {
+		block_txs_cache_release(new_idx.block_txs)
+		new_idx.block_txs = block_txs_cache_retain(old.block_txs)
+	}
+	// Summaries check themselves against the chain on every use, so they
+	// too are good for any generation.
+	if old.summaries != nil && new_idx.summaries != old.summaries {
+		addr_summary_cache_release(new_idx.summaries)
+		new_idx.summaries = addr_summary_cache_retain(old.summaries)
+	}
 }
 
-index_open :: proc(cfg: Config, allocator := context.allocator) -> (idx: ^Index, err: Error) {
+index_open :: proc(
+	cfg: Config,
+	allocator := context.allocator,
+	tier: ^Recent_Tier = nil, // optional, taken over (also on failure): the tier already loaded
+) -> (
+	idx: ^Index,
+	err: Error,
+) {
 	cfg := config_fill_defaults(cfg)
-	format_check(cfg) or_return
+	if ferr := format_check(cfg); ferr != nil {
+		recent_close(tier)
+		return nil, ferr
+	}
 	idx = new(Index, allocator)
+	idx.recent = tier
 	idx.cfg = cfg
 	idx.allocator = allocator
 	idx.file_index = make(map[u32]int, allocator)
 	idx.txid_cache = make(map[u64][32]u8, allocator)
 	idx.txid_cache_prev = make(map[u64][32]u8, allocator)
+	idx.block_txs = block_txs_cache_make(allocator)
+	idx.summaries = addr_summary_cache_make(allocator)
 	idx.refs = 1
 	idx.compact = cfg.compact
 	defer if err != nil {
@@ -166,7 +203,9 @@ index_open :: proc(cfg: Config, allocator := context.allocator) -> (idx: ^Index,
 	}
 
 	// Attach the recent tier so queries include blocks inside the horizon.
-	idx.recent = recent_open(cfg.index_dir, allocator, true) or_return
+	if idx.recent == nil {
+		idx.recent = recent_open(cfg.index_dir, allocator, true) or_return
+	}
 	index_reconcile_tier(idx) or_return
 	return idx, nil
 }
@@ -242,6 +281,8 @@ index_close :: proc(idx: ^Index) {
 	delete(idx.txid_cache)
 	delete(idx.txid_cache_prev)
 	delete(idx.hash_index)
+	block_txs_cache_release(idx.block_txs)
+	addr_summary_cache_release(idx.summaries)
 	free(idx, idx.allocator)
 }
 
@@ -298,7 +339,6 @@ index_map_file :: proc(idx: ^Index, f: ^Blk_File) -> Error {
 // of the history keyspace (the prefix determines the bucket, so no other
 // run can hold its rows), plus the recent tier when attached. The cursor
 // must outlive the iterator (stack allocation at the call site is fine).
-@(private = "file")
 history_iter_make :: proc(idx: ^Index, sh: [32]u8, cur: ^Recent_Cursor) -> ^munin.Iter {
 	sh := sh
 	bucket, _ := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits)
@@ -326,29 +366,10 @@ query_balance :: proc(idx: ^Index, sh: [32]u8) -> (balance: i64, err: Error) {
 		}
 		return balance, nil
 	}
-	sh := sh
-	cur: Recent_Cursor
-	it := history_iter_make(idx, sh, &cur)
-	defer {
-		munin.iter_close(it)
-		free(it, idx.allocator)
-	}
-
-	munin.iter_seek(it, sh[:]) or_return
-	for munin.iter_valid(it) {
-		key := munin.iter_key(it)
-		if !bytes.has_prefix(key, sh[:]) {
-			break
-		}
-		amount := i64(history_value_decode(munin.iter_value(it)))
-		if history_key_decode(key).direction == DIRECTION_FUNDING {
-			balance += amount
-		} else {
-			balance -= amount
-		}
-		munin.iter_next(it) or_return
-	}
-	return balance, nil
+	// The totals are remembered for histories of any size worth it, and
+	// brought up to date from the rows added since (addr_summary.odin).
+	s := addr_summary(idx, sh) or_return
+	return i64(s.funded_sum) - i64(s.spent_sum), nil
 }
 
 History_Entry :: struct {
@@ -405,6 +426,7 @@ query_history :: proc(
 		if limit >= 0 && len(out) >= limit && (len(out) == 0 || out[len(out) - 1].height != row.height) {
 			break
 		}
+		inline_charge(1) or_return
 		append(
 			&out,
 			History_Entry {
@@ -483,6 +505,19 @@ query_history_resolved :: proc(
 	// process on a deep address. (Plain datadirs read zero-copy, which is
 	// why synthetic tests never saw this.)
 	scratch := make([dynamic]byte, context.temp_allocator)
+	// Cache pass: resolve what we can without touching a block, under one
+	// hold of the cache's lock. Taking it once per entry made a history of
+	// a few hundred entries mostly lock traffic between the workers.
+	hits := make([]bool, len(entries), context.temp_allocator)
+	sync.mutex_lock(&idx.txid_cache_mu)
+	for &en, k in entries {
+		if id, hit := txid_cache_get_locked(idx, en.height, en.txnum); hit {
+			out[k] = Resolved_History_Entry{entry = en, txid = id}
+			hits[k] = true
+		}
+	}
+	sync.mutex_unlock(&idx.txid_cache_mu)
+
 	i := 0
 	for i < len(entries) {
 		height := entries[i].height
@@ -490,15 +525,10 @@ query_history_resolved :: proc(
 			return out, Corruption.Bad_Record
 		}
 
-		// Cache pass: resolve what we can without touching the block.
 		j := i
 		all_cached := true
 		for j < len(entries) && entries[j].height == height {
-			if id, hit := txid_cache_get(idx, height, entries[j].txnum); hit {
-				out[j] = Resolved_History_Entry{entry = entries[j], txid = id}
-			} else {
-				all_cached = false
-			}
+			all_cached &&= hits[j]
 			j += 1
 		}
 		if all_cached {
@@ -506,6 +536,37 @@ query_history_resolved :: proc(
 			continue
 		}
 
+		// A block inside the reorg horizon cannot use the (height, txnum)
+		// cache, and an address active in the last hundred blocks used to
+		// pay a walk of each of them on every request. Such a block's
+		// txids come from the per-block cache instead, which is keyed by
+		// block hash. Older blocks use it only when it happens to hold
+		// them: building an entry hashes the whole block, far more than
+		// the one transaction wanted here.
+		{
+			e: ^Block_Txs
+			if !txid_cacheable(idx, height) {
+				e = block_txs_get(idx, height) or_return
+			} else {
+				e = block_txs_peek(idx, height)
+			}
+			if e != nil {
+				defer block_txs_release(e)
+				for k in i ..< j {
+					if hits[k] {continue}
+					if int(entries[k].txnum) >= len(e.txids) {
+						return out, Corruption.Bad_Record
+					}
+					out[k] = Resolved_History_Entry{entry = entries[k], txid = e.txids[entries[k].txnum]}
+				}
+				i = j
+				continue
+			}
+		}
+
+		if cerr := inline_charge(INLINE_COST_BLOCK_WALK); cerr != nil {
+			return out, cerr
+		}
 		hdr := &idx.chain[height]
 		fi, fok := idx.file_index[hdr.file_no]
 		if !fok {
@@ -541,8 +602,8 @@ query_history_resolved :: proc(
 				cur_hashed = false
 			}
 			if !cur_hashed {
-				if id, hit := txid_cache_get(idx, height, u32(cur_txnum)); hit {
-					cur_txid = id
+				if hits[i] {
+					cur_txid = out[i].txid
 				} else {
 					ptx, _ := tx_parse(cur_raw, cur_txnum == 0)
 					cur_txid = ptx.txid
@@ -585,16 +646,30 @@ query_utxos :: proc(
 	out := make([dynamic]Utxo, allocator)
 	defer if err != nil {delete(out)}
 
+	// An input that spends one of this script's outputs writes two rows in
+	// the same step: the spend row looked up below, and a spend row in
+	// this script's own history. So a history without a single spend row
+	// has no spent outputs, and the lookups — one per output, each a seek
+	// into the spends keyspace — can be skipped altogether. Addresses that
+	// only ever receive are exactly the ones with long lists here.
+	none_spent := false
+	if !idx.compact {
+		sm := addr_summary(idx, sh) or_return
+		none_spent = sm.spent_count == 0
+	}
+
 	key: [SPENDS_KEY_LEN]byte
 	for &r in resolved {
 		if r.entry.direction != DIRECTION_FUNDING {
 			continue
 		}
-		copy(key[0:32], r.txid[:])
-		put_u32be(key[32:], r.entry.io_index)
-		_, spent := spends_lookup(idx, key) or_return
-		if spent {
-			continue
+		if !none_spent {
+			copy(key[0:32], r.txid[:])
+			put_u32be(key[32:], r.entry.io_index)
+			_, spent := spends_lookup(idx, key) or_return
+			if spent {
+				continue
+			}
 		}
 		append(
 			&out,
@@ -626,6 +701,10 @@ spends_lookup :: proc(
 	found: bool,
 	err: Error,
 ) {
+	if cerr := inline_charge(INLINE_COST_LOOKUP); cerr != nil {
+		err = cerr
+		return
+	}
 	key := key
 	if idx.compact {
 		txid: [32]u8
@@ -763,6 +842,7 @@ query_outpoint :: proc(
 // verified prefix scan on compact ones.
 txloc_lookup :: proc(idx: ^Index, txid: [32]u8) -> (loc: Txloc_Value, found: bool, err: Error) {
 	txid := txid
+	inline_charge(INLINE_COST_LOOKUP) or_return
 	if idx.recent != nil {
 		if rloc, rfound := recent_lookup_txloc(idx.recent, txid); rfound {
 			return rloc, true, nil
@@ -791,6 +871,23 @@ resolve_txid_at :: proc(idx: ^Index, height: u32, txnum: u32) -> (txid: [32]u8, 
 	if int(height) >= len(idx.chain) {
 		return {}, Corruption.Bad_Record
 	}
+	{
+		// See query_history_resolved for when the per-block cache is used.
+		e: ^Block_Txs
+		if !txid_cacheable(idx, height) {
+			e = block_txs_get(idx, height) or_return
+		} else {
+			e = block_txs_peek(idx, height)
+		}
+		if e != nil {
+			defer block_txs_release(e)
+			if int(txnum) >= len(e.txids) {
+				return {}, Corruption.Bad_Record
+			}
+			return e.txids[txnum], nil
+		}
+	}
+	inline_charge(INLINE_COST_BLOCK_WALK) or_return
 	hdr := &idx.chain[height]
 	fi, fok := idx.file_index[hdr.file_no]
 	if !fok {
@@ -845,68 +942,31 @@ query_merkle :: proc(
 	if int(height) >= len(idx.chain) {
 		return 0, 0, nil, false, Corruption.Bad_Record
 	}
-	hdr := &idx.chain[height]
-	fi, fok := idx.file_index[hdr.file_no]
-	if !fok {
-		return 0, 0, nil, false, Corruption.Truncated
+	// The block's txids and merkle levels are worked out once and checked
+	// against the header's merkle root then (block_cache.odin); a proof is
+	// read off them.
+	e, eerr := block_txs_get(idx, height)
+	if eerr != nil {
+		return 0, 0, nil, false, eerr
 	}
-	f := &idx.files[fi]
-	if merr := index_map_file(idx, f); merr != nil {
-		return 0, 0, nil, false, merr
-	}
-	scratch := make([dynamic]byte, context.temp_allocator)
-	block, berr := blk_payload_bytes(f, hdr.offset, hdr.length, &scratch)
-	if berr != nil {
-		return 0, 0, nil, false, berr
-	}
-
-	ids := make([dynamic][32]u8, context.temp_allocator)
+	defer block_txs_release(e)
 	tpos := -1
-	it: Tx_Iter
-	if ierr := tx_iter_init(&it, block); ierr != nil {
-		return 0, 0, nil, false, ierr
-	}
-	for {
-		tx, ok := tx_iter_next(&it)
-		if !ok {break}
-		if tx.txid == txid {
-			tpos = len(ids)
+	if !idx.compact && loc.offset >= idx.chain[height].offset {
+		// The row says where the transaction's bytes start.
+		if p, ok := block_txs_position(e, loc.offset - idx.chain[height].offset); ok && e.txids[p] == txid {
+			tpos = p
 		}
-		append(&ids, tx.txid)
 	}
-	if it.err != nil {
-		return 0, 0, nil, false, it.err
+	if tpos < 0 {
+		for &id, i in e.txids {
+			if id == txid {
+				tpos = i
+				break
+			}
+		}
 	}
 	if tpos < 0 {
 		return 0, 0, nil, false, Corruption.Bad_Record
 	}
-	pos = u32(tpos)
-
-	out := make([dynamic][32]u8, allocator)
-	level := ids
-	p := tpos
-	for len(level) > 1 {
-		sib := p ~ 1
-		if sib >= len(level) {
-			sib = p
-		}
-		append(&out, level[sib])
-		next := make([dynamic][32]u8, context.temp_allocator)
-		i := 0
-		for i < len(level) {
-			a := level[i]
-			b := level[min(i + 1, len(level) - 1)]
-			append(&next, sha256d_parts({a[:], b[:]}))
-			i += 2
-		}
-		level = next
-		p >>= 1
-	}
-	mroot: [32]u8
-	copy(mroot[:], hdr.raw[36:68])
-	if level[0] != mroot {
-		delete(out)
-		return 0, 0, nil, false, Corruption.Bad_Record
-	}
-	return height, pos, out[:], true, nil
+	return height, u32(tpos), block_txs_branch(e, tpos, allocator), true, nil
 }

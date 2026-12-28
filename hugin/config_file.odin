@@ -50,6 +50,8 @@ File_Config :: struct {
 	esplora_bind: string,
 	query_workers: int,
 	cache_mb:      int,
+	max_connections: int,
+	io_threads:    int,
 	workers:     int,
 	bucket_bits: int,
 	horizon:     int,
@@ -113,6 +115,8 @@ config_file_load :: proc(
 	fc.esplora = -1
 	fc.query_workers = -1
 	fc.cache_mb = -1
+	fc.max_connections = -1
+	fc.io_threads = -1
 	fc.allocator = allocator
 
 	data, rerr := os.read_entire_file(path, context.temp_allocator)
@@ -215,6 +219,10 @@ config_file_load :: proc(
 			}
 		case "esplora_bind", "esplora-bind":
 			set_config_string(&fc.esplora_bind, value, allocator) or_return
+		case "io_threads", "io-threads":
+			fc.io_threads = parse_config_uint(value) or_return
+		case "max_connections", "max-connections":
+			fc.max_connections = parse_config_uint(value) or_return
 		case "cache_mb", "cache-mb":
 			fc.cache_mb = parse_config_uint(value) or_return
 		case "query_workers", "query-workers":

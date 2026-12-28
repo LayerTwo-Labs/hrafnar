@@ -12,6 +12,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:log"
+import "core:nbio"
 import "core:mem"
 import "core:os"
 import "core:sync"
@@ -63,6 +64,20 @@ PROMOTE_BATCH_DEFAULT :: 150
 // scripthashes with new confirmed events (the caller initializes the map
 // with its preferred allocator), whether the tip moved, and whether a
 // reorg unwound anything.
+// Catchup_Session is what one long-lived writer carries from one
+// catchup_run to the next. Only the holder of the index's writer lock may
+// keep one: nothing else can then have changed what it remembers.
+Catchup_Session :: struct {
+	rt: ^Recent_Tier, // owned; nil until a cycle completes, and after one fails
+}
+
+catchup_session_destroy :: proc(s: ^Catchup_Session) {
+	if s.rt != nil {
+		recent_close(s.rt)
+		s.rt = nil
+	}
+}
+
 Catchup_Report :: struct {
 	touched:     map[[32]u8]struct {},
 	tip_changed: bool,
@@ -97,6 +112,7 @@ catchup_run :: proc(
 	cancel: ^bool = nil, // nil: use the process-global daemon stop flag
 	yield: ^Yield_Check = nil, // lets compaction step aside for a new block
 	allocator := context.allocator,
+	session: ^Catchup_Session = nil, // a daemon's: keeps the tier loaded between cycles
 ) -> (
 	err: Error,
 ) {
@@ -122,8 +138,32 @@ catchup_run :: proc(
 		return cperr
 	}
 
-	rt := recent_open(cfg.index_dir, allocator) or_return
-	defer recent_close(rt)
+	// A daemon's cycles keep the tier loaded: reading, checksumming and
+	// sorting the whole log again for every block cost more than indexing
+	// the block. It is reused only while the log is byte-for-byte the
+	// length this state accounts for, and never after a failed cycle.
+	rt: ^Recent_Tier
+	carried := false
+	if session != nil && session.rt != nil {
+		rt = session.rt
+		session.rt = nil
+		if recent_matches_log(rt) {
+			carried = true
+		} else {
+			recent_close(rt)
+			rt = nil
+		}
+	}
+	if rt == nil {
+		rt = recent_open(cfg.index_dir, allocator) or_return
+	}
+	defer {
+		if session != nil && err == nil {
+			session.rt = rt
+		} else {
+			recent_close(rt)
+		}
+	}
 
 	// Databases open lazily (manifest reads only), so opening them up
 	// front is cheap — and the promotion-crash reconcile below needs them
@@ -134,6 +174,16 @@ catchup_run :: proc(
 	defer munin.db_close(db_txloc)
 	db_spends := munin.db_open(index_subdir(cfg, "spends"), allocator, false, cfg.cache_bytes) or_return
 	defer munin.db_close(db_spends)
+
+	// The partition count is a property of the index, recorded in its
+	// manifests — not of whatever the configuration says today. Rows
+	// promoted with a different count would be filed under buckets no
+	// reader looks in.
+	if db_txloc.cfg.bucket_bits != db_history.cfg.bucket_bits || db_spends.cfg.bucket_bits != db_history.cfg.bucket_bits {
+		log.errorf("hugin: the three keyspaces of %s disagree on bucket_bits", cfg.index_dir)
+		return Corruption.Bad_Record
+	}
+	cfg.bucket_bits = db_history.cfg.bucket_bits
 	// Compaction below runs beside the index generation that is being
 	// served, which holds its own read-only handles on these directories.
 	// Unlinking a merged-away run at once broke every query that reached
@@ -147,7 +197,15 @@ catchup_run :: proc(
 	// blocks represented in BOTH tiers — queries then fail loudly with
 	// Duplicate_Key rather than serve wrong data. Detect and heal it here,
 	// before anything reads.
-	reconcile_interrupted_promotion(cfg, rt, db_history, db_txloc, db_spends) or_return
+	//
+	// A tier carried over from this writer's previous cycle needs no such
+	// check: that cycle ran to the end (a failed one drops the tier, see
+	// above), so no promotion of its was cut short, and nothing else has
+	// written since — the log is unchanged and the writer lock is ours.
+	// The check probes all three keyspaces, a quarter of a cycle's work.
+	if !carried {
+		reconcile_interrupted_promotion(cfg, rt, db_history, db_txloc, db_spends) or_return
+	}
 
 	// --- rebuild the header DAG and select the most-work chain ------------
 	// Incremental: headers.dat already carries every known main-chain
@@ -475,7 +533,6 @@ catchup_run :: proc(
 				h_rows[:],
 				t_rows[:],
 				s_rows[:],
-				full_resort = false,
 			) or_return
 
 			// The block is in the tier now, so its transactions are
@@ -508,9 +565,6 @@ catchup_run :: proc(
 				)
 			}
 		}
-		// The loop sorted only txloc per block. Bring history and spends
-		// back in order now, once, before anything reads them.
-		recent_resort(rt)
 	}
 
 	// --- persist chain state ----------------------------------------------
@@ -1377,6 +1431,7 @@ Catchup_Runner :: struct {
 	tip_changed: bool,
 	reorg:       bool,
 	refreshed:   bool, // a new index generation is in the slot
+	wake:        ^nbio.Event_Loop, // serve loop to wake on news; set and cleared under mu
 	allocator:   runtime.Allocator,
 	thread:      ^thread.Thread,
 }
@@ -1468,6 +1523,8 @@ runner_should_yield :: proc(user: rawptr) -> bool {
 @(private = "file")
 CATCHUP_FAILURES_BEFORE_ERROR :: 5
 
+TIP_WATCH_INTERVAL_MS :: 5
+
 // How far ahead of its validated tip a node fetches blocks (Bitcoin Core's
 // BLOCK_DOWNLOAD_WINDOW), and so how far back from ours the header scan
 // reaches for blocks written out of height order.
@@ -1534,11 +1591,16 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 	state := daemon_state_snapshot(r.cfg)
 	last := time.now()
 	failures := 0
+	session: Catchup_Session
+	defer catchup_session_destroy(&session)
 
 	for !sync.atomic_load(&r.stop) {
 		due := time.duration_seconds(time.since(last)) >= f64(r.poll_seconds)
 		if !due && !tip_watch_changed(&watch) {
-			time.sleep(200 * time.Millisecond)
+			// Two stat calls per look: cheap enough to look often. At
+			// 200 ms this sleep alone was most of the time between a
+			// block landing on disk and subscribers hearing of it.
+			time.sleep(TIP_WATCH_INTERVAL_MS * time.Millisecond)
 			free_all(context.temp_allocator)
 			continue
 		}
@@ -1554,7 +1616,7 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 		// the next block). Taken first, anything written since shows up as
 		// a change; at worst that costs one cycle that finds nothing new.
 		tip_watch_refresh(&watch, r.cfg)
-		if cerr := catchup_run(r.cfg, &rep, &r.stop, &yield); cerr != nil && cerr != Error(Usage_Error.Cancelled) {
+		if cerr := catchup_run(r.cfg, &rep, &r.stop, &yield, context.allocator, &session); cerr != nil && cerr != Error(Usage_Error.Cancelled) {
 			if is_fatal_catchup_error(cerr) {
 				log.errorf("hrafnar: fatal during catch-up: %v", cerr)
 				sync.mutex_lock(&r.mu)
@@ -1588,7 +1650,14 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 		refreshed := false
 		new_state := daemon_state_snapshot(r.cfg)
 		if new_state != state {
-			if new_idx, oerr := index_open(r.cfg); oerr == nil {
+			// The new generation reads the tier from the writer's memory
+			// rather than from the log again. Same thread, nothing has
+			// run since the cycle ended, so it is the log's content.
+			snap: ^Recent_Tier
+			if session.rt != nil {
+				snap, _ = recent_clone(session.rt)
+			}
+			if new_idx, oerr := index_open(r.cfg, context.allocator, snap); oerr == nil {
 				// Only now: a failed reopen must be retried next cycle,
 				// not forgotten until the next block happens to arrive.
 				state = new_state
@@ -1627,6 +1696,11 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 			r.tip_changed ||= rep.tip_changed
 			r.reorg ||= rep.reorg
 			r.refreshed ||= refreshed
+			// Wake the serve loop now. It otherwise notices at its next
+			// tick, up to 200 ms after the block was indexed.
+			if r.wake != nil {
+				nbio.wake_up(r.wake)
+			}
 			sync.mutex_unlock(&r.mu)
 		}
 		free_all(context.temp_allocator)

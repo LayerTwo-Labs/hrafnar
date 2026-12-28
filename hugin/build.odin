@@ -300,7 +300,26 @@ scatter_mean_bucket_bytes :: proc(sc: ^Scatter, row_size: int) -> int {
 	return int(total / u64(sc.n_buckets)) * row_size
 }
 
+// bucket_bits_for_chain picks the partition count for a chain of this many
+// bytes when the configuration does not: about 16 MiB of block data per
+// bucket, between 16 buckets and the full-chain default of 4096.
+//
+// The default alone is wrong for a small chain. Each phase-2 task spreads
+// its history rows over every bucket; with 4096 buckets and a chain of
+// under a gigabyte that is about one row per bucket per task, appended one
+// write call at a time — five million of them on a 650 MB regtest chain,
+// 83 s of kernel time for an index that takes 3 s to build otherwise.
+bucket_bits_for_chain :: proc(total_bytes: u64) -> u32 {
+	BYTES_PER_BUCKET :: 16 << 20
+	bits: u32 = 4
+	for bits < BUCKET_BITS_DEFAULT && (u64(1) << bits) * BYTES_PER_BUCKET < total_bytes {
+		bits += 1
+	}
+	return bits
+}
+
 build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allocator) -> (err: Error) {
+	bucket_bits_given := cfg.bucket_bits != 0
 	cfg := config_fill_defaults(cfg)
 	start_time := time.now()
 
@@ -343,6 +362,21 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 		blkfile_map(&f) or_return
 		b.file_index[f.file_no] = i
 		total_bytes += u64(len(f.data))
+	}
+	if !bucket_bits_given {
+		// Recorded in each database's manifest; everything after the build
+		// reads it from there.
+		cfg.bucket_bits = bucket_bits_for_chain(total_bytes)
+		b.cfg.bucket_bits = cfg.bucket_bits
+		b.n_buckets = 1 << cfg.bucket_bits
+		if cfg.bucket_bits != BUCKET_BITS_DEFAULT {
+			log.infof(
+				"hugin: %d MB of blocks: using %d buckets (bucket_bits = %d) rather than the full-chain default",
+				total_bytes >> 20,
+				b.n_buckets,
+				cfg.bucket_bits,
+			)
+		}
 	}
 	// Phase 1 spills three keyspaces (txloc + the two join sides) before
 	// anything is deleted: peak work-dir usage lands near 0.75x the

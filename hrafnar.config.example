@@ -27,8 +27,9 @@ network = mainnet
 ; Worker threads for the bulk build. Default: core count.
 ;workers = 16
 
-; Keyspace partition bits. Default 12 (4096 buckets). Raise to 13-14 on
-; memory-constrained machines.
+; Keyspace partition bits. Default: chosen from the size of the chain when
+; the index is built, at most 12 (4096 buckets); a small chain gets fewer.
+; An existing index keeps the count it was built with.
 ;bucket_bits = 12
 
 ; Reorg horizon in blocks. Default 100.
@@ -111,6 +112,14 @@ network = mainnet
 ; throughput flat while latency climbs with client count — that means the
 ; pool is the bottleneck. contrib/loadtest.ts measures exactly that.
 ;query_workers = 8
+
+; Threads that read requests and write responses. Each holds its own share
+; of the connections. Default: half the cores less one, between 1 and 4.
+;io_threads = 4
+
+; Most client connections held at once, Electrum and Esplora together.
+; Each costs a file descriptor and a few kilobytes while idle.
+;max_connections = 5000
 
 ; Block cache per database handle, in MiB (default 256). The index is three
 ; databases and the daemon holds two sets of handles — three for a moment
