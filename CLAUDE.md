@@ -5,7 +5,9 @@ Two Odin packages in one repository:
 - **`munin/`** — an embedded, bulk-load-oriented sorted-key storage engine. Opaque byte keys,
   immutable runs, merge-free ingest. Knows nothing about Bitcoin.
 - **`hugin/`** — a Bitcoin block indexer built on Munin. Reads `blk*.dat` from a Bitcoin Core
-  data directory and answers address balance and history queries.
+  data directory and answers address balance and history queries. Also indexes eCash
+  (mainnet, signet, regtest), a Bitcoin Core fork: same block and address formats, its own network
+  magic and ports, and ASERT difficulty that changes every block.
 
 Named for Odin's ravens: *Huginn* (thought) goes out and looks at the world, *Muninn* (memory)
 holds what it found.
@@ -77,6 +79,8 @@ hrafnar/
     query.odin              balance, history, tx lookup
     block_cache.odin        per-block txids, tx offsets and merkle levels, keyed by block hash
     addr_summary.odin       per-scripthash confirmed totals, self-validating against the chain
+    txloc_cache.odin        main-body transaction locations by txid, self-validating likewise
+    prevout_cache.odin      output value and script by outpoint (a txid fixes these for good)
     inline.odin             work budget for requests answered on an I/O thread
     jsonw.odin              direct JSON writers for hot response paths
     lock.odin               the single-writer lock on an index directory

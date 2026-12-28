@@ -346,6 +346,14 @@ session-keeping writer and through fresh cycles and compares the files they leav
 
 The cost is memory: the DAG is roughly 250 bytes per header, about 220 MB on a full chain.
 
+Also in the session: for each blk file, the last record the scans met. The next scan
+of that file starts there, and reads that record again — it was the newest in the file,
+the one a node might still have been writing. If the record at the mark is no longer the
+block it was, the file is read from the top. These marks are dropped with the DAG.
+
+Index generations the serve loop stops using are handed to the indexing thread to
+release: closing one (three databases, the tier) took the I/O thread up to 30 ms.
+
 ### 5.3.2 Serving a block before the chain state is written
 
 Once a cycle's blocks are in the tier and appended to `recent.log`, the daemon opens a new
@@ -361,6 +369,22 @@ Read `CHECKPOINT`. Verify the recorded `block_hash` is still on the most-work ch
 recorded height. If it is not, a crash interrupted a reorg — treat it as a reorg from that
 height and unwind before doing anything else. Height alone is insufficient; this is the whole
 reason the checkpoint stores a hash.
+
+### 5.5 Caches on the serving path
+
+All are owned by an `Index`, reference-counted, and handed from one generation to the
+next (`index_adopt_txid_cache`). The rule for each is the same: either what it holds can
+never change, or every use checks it against the chain.
+
+| cache | key | holds | why it cannot be stale |
+|---|---|---|---|
+| `block_cache.odin` | block hash | txids, tx offsets, merkle levels | keyed by the block's own hash; merkle root verified when built |
+| `addr_summary.odin` | scripthash | confirmed totals, last row counted | valid only while the chain has the block of the last row counted; newer rows are added on use |
+| `txloc_cache.odin` | txid | file, offset, length, height (main body, exact indexes) | carries the block hash; used only while the chain has that block at that height |
+| `prevout_cache.odin` | outpoint | value and script (scripts up to 42 bytes) | a txid commits to its outputs |
+| address memo (`address.odin`) | script + network, per thread | the encoded address | a pure function of its key |
+
+The last three are fixed-size tables where a newcomer replaces what was in its slot.
 
 ---
 

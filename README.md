@@ -4,7 +4,8 @@
 
 <h1 align="center">Hrafnar</h1>
 
-A fast, standalone Bitcoin address indexer in [Odin](https://odin-lang.org), named for
+A fast, standalone address indexer for Bitcoin and [eCash](#running-against-ecash) in
+[Odin](https://odin-lang.org), named for
 Odin's ravens (*hrafnar*), serving three interfaces from one binary: a **CLI**, an
 **Electrum server** for wallets, and an **esplora-compatible HTTP API** for apps and
 explorers. It builds its index by reading `blk*.dat` straight from a Bitcoin Core data
@@ -487,6 +488,84 @@ Reading the output: if throughput stays flat while latency rises in proportion t
 client count, the query worker pool is saturated — raise `query_workers`. If both stay
 put as clients climb, you have headroom.
 
+## Benchmarks
+
+Measured against [hematite](https://github.com/Psycarlo/hematite), an Esplora and
+Electrum server with the same job, following the method its README describes: a regtest
+chain of 1,500 blocks holding 2.9 million transactions, both servers reading the same
+node's files on the same machine, one after the other.
+
+Read these as a comparison on one machine on one day, not as absolute figures. The
+machine is a 10-core Apple M1 Max laptop running macOS; nothing here was run on Linux.
+The load generator is ours (one blocking thread per connection) and shares the machine
+with the server, so the rows near 140,000 requests/second show the ceiling of that
+arrangement rather than of either server. Runs vary by several percent, and the
+block-arrival figures by more.
+
+**Building the index** (median of 3):
+
+| | hrafnar | hrafnar, compact | hematite |
+|---|---:|---:|---:|
+| wall time | 0.97 s | 0.94 s | 0.96 s |
+| CPU time | 5.1 s | 4.7 s | 4.5 s |
+| peak memory | 1,456 MB | 1,527 MB | 870 MB |
+| index on disk | 584 MB | 293 MB | 638 MB |
+
+hrafnar's figure is the `index` command; hematite's is the time from start until it
+serves the tip.
+
+**Requests per second**, 32 connections, caches warm, median of five one-second runs.
+hrafnar with an exact index, 4 I/O threads and 5 query workers; hematite with its
+defaults (4 HTTP threads):
+
+| request | hrafnar | hematite |
+|---|---:|---:|
+| REST transaction | 136,700 | 133,200 |
+| REST merkle proof | 138,600 | 16,500 |
+| REST address | 139,900 | 139,400 |
+| REST address transactions | 115,600 | 97,700 |
+| REST address UTXOs | 139,100 | 138,500 |
+| REST busy address (28,745 history entries) | 140,700 | 137,100 |
+| REST busy address, transactions page | 60,900 | 20,600 ¹ |
+| REST busy address, UTXOs (7 MB response) | 554 | refused ² |
+| REST block transactions page | 69,100 | 48,700 |
+| REST tip height | 143,400 | 144,700 |
+| Electrum transaction | 141,000 | 139,000 |
+| Electrum merkle proof | 140,500 | 16,600 |
+| Electrum balance | 142,400 | 143,400 |
+| Electrum history | 140,400 | 143,000 |
+| Electrum history, ~290 entries | 70,000 | 74,500 |
+| Electrum unspent, ~290 entries | 58,400 | 36,900 |
+| Electrum balance, busy script | 142,700 | 145,400 |
+
+¹ An earlier run the same day, with the chain a few hundred empty blocks shorter,
+measured hematite at 56,100 here. We do not know what accounts for the difference.
+² hematite refuses address listings above 500 entries by default; hrafnar returns all
+28,745 outputs.
+
+hematite's transaction pages are about 15% larger than hrafnar's for the same
+transactions, so those rows are not byte for byte the same work.
+
+**A new block**, mined empty on top of that chain:
+
+| | hrafnar | hematite |
+|---|---:|---:|
+| reaches one Electrum subscriber | 9–11 ms | 10–27 ms |
+| reaches all of 1,800 clients (each subscribed to headers and 20 scripts) | 21–63 ms | 23–54 ms |
+| 1,800 clients connected and subscribed | 0.9 s | 0.2–0.4 s |
+| daemon memory after the request run | 879 MB | 1,593 MB |
+
+The ranges are across runs; for the 1,800-client row they overlap entirely and we could
+not measure a consistent difference.
+
+**What the benchmark does not cover.** A regtest chain of 1,500 blocks says nothing
+about a chain of 900,000. One number that does: on a synthetic chain with 900,000
+headers, hrafnar's catch-up cycle for one new block takes about 0.12 s, of which about
+65 ms is before the block is served. Compact indexes are not in the table: their
+transaction and merkle requests run at the speeds above, their address queries much
+slower (around 22,000 requests/second for a small address, a few hundred for a
+290-entry history). For serving figures on mainnet, see [Status](#status).
+
 ## Configuration
 
 `hrafnar.config` (INI style) is searched at `--config PATH`, then `./hrafnar.config`,
@@ -657,6 +736,19 @@ that started before a new block finishes against the index it began with, and th
 atomic. A fault inside a request handler aborts *that request* — the client gets an
 error and the daemon keeps serving.
 
+A new block is served as soon as it is in the recent tier and its log; the chain state
+(`headers.dat`, `CHECKPOINT`) is synced to disk after that, in the same order as
+always. The daemon's indexing thread keeps the recent tier and the header DAG in memory
+between blocks, so a block costs the work for that block and not a re-read of the chain.
+
+Serving leans on a handful of caches, all shared from one index generation to the next
+and none able to serve a stale answer: per-block transaction ids, offsets and merkle
+levels, keyed by block hash (up to 256 MB); per-address confirmed totals, checked
+against the chain on every use; transaction locations, checked the same way; previous
+outputs by outpoint, which a txid fixes for good (6 MB each for the last two); and the
+last few addresses each thread encoded. On a full chain the header DAG adds about
+220 MB to the daemon.
+
 ### Hot paths
 
 Three inner loops run over every byte the engine touches, so each uses the widest
@@ -703,6 +795,11 @@ Running against mainnet and verified end to end by real wallets over both protoc
   nothing degraded
 - new blocks and mempool churn no longer interrupt serving at all: those run on their
   own threads
+- eCash mainnet (and its signet and regtest) is supported alongside Bitcoin: its
+  network magic and ports, Bitcoin's address formats, and per-block ASERT difficulty — see
+  [Running against eCash](#running-against-ecash)
+- on a regtest benchmark against a comparable server, level or ahead on nearly every
+  request type and on new-block latency — see [Benchmarks](#benchmarks)
 - hot paths use SIMD and hardware instructions where they earn it: block
   de-obfuscation at ~50 GB/s (36x the scalar loop) and CRC32C on the CPU's own
   instruction (4.4x the table), both runtime-detected so one binary serves every CPU
