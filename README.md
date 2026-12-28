@@ -500,7 +500,7 @@ index   = /home/you/.hrafnar/mainnet  ; where to store hrafnars index files
 network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ecash-signet|ecash-regtest
 ;work = /mnt/scratch/work             ; build scratch on another disk (see Disk space)
 ;workers = 12                         ; build threads (default: core count)
-;bucket_bits = 12                     ; keyspace partitions (default 4096)
+;bucket_bits = 12                     ; keyspace partitions (default: by chain size, at most 4096)
 ;horizon = 100                        ; reorg horizon in blocks
 ;compact = on                         ; ~3x smaller index, slower address queries
 ;rpc = 127.0.0.1:8332                 ; bitcoind RPC for mempool tracking
@@ -515,6 +515,8 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;esplora = on                         ; esplora-compatible HTTP API (default off)
 ;esplora_bind = 127.0.0.1:3000
 ;query_workers = 8                    ; query threads (default: half the cores, min 4)
+;io_threads = 4                       ; threads reading requests and writing responses (default: half the cores less one, 1..4)
+;max_connections = 5000               ; Electrum and Esplora clients together
 ;cache_mb = 256                       ; block cache per database handle, MiB (see hrafnar.config.example)
 ```
 
@@ -647,8 +649,10 @@ truncate-and-reindex.
 The daemon separates work that must never block serving. Chain indexing and mempool
 syncing each run on their own thread; queries execute on a worker pool (`query_workers`,
 default half the cores) — including the status recomputed for each subscribed address
-when a block arrives — and the I/O thread does nothing but read requests, write
-responses, and push notifications. Index generations are reference-counted, so a request
+when a block arrives. Requests are read and responses written by a few I/O threads
+(`io_threads`), each with its own share of the connections; a request that turns out to
+be cheap is answered right there, and anything that exceeds a small work budget is
+handed to the pool, so one slow request never holds up an I/O thread's other clients. Index generations are reference-counted, so a request
 that started before a new block finishes against the index it began with, and the swap is
 atomic. A fault inside a request handler aborts *that request* — the client gets an
 error and the daemon keeps serving.

@@ -75,6 +75,10 @@ hrafnar/
     recent.odin             reorg-horizon tier and its append log
     catchup.odin            incremental indexing, reorg detection and unwind
     query.odin              balance, history, tx lookup
+    block_cache.odin        per-block txids, tx offsets and merkle levels, keyed by block hash
+    addr_summary.odin       per-scripthash confirmed totals, self-validating against the chain
+    inline.odin             work budget for requests answered on an I/O thread
+    jsonw.odin              direct JSON writers for hot response paths
     lock.odin               the single-writer lock on an index directory
   cmd/
     hugin/                  CLI
