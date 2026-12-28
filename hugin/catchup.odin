@@ -69,12 +69,30 @@ PROMOTE_BATCH_DEFAULT :: 150
 // keep one: nothing else can then have changed what it remembers.
 Catchup_Session :: struct {
 	rt: ^Recent_Tier, // owned; nil until a cycle completes, and after one fails
+	// Called once the cycle's blocks are in the tier (and its log), before
+	// the chain state is written: the chain as it now stands and the tier
+	// holding its newest blocks, both borrowed for the call.
+	publish:      proc(user: rawptr, chain: []Stored_Header, rt: ^Recent_Tier, report: ^Catchup_Report),
+	publish_user: rawptr,
+
+	// The header DAG as the last completed cycle left it: every header of
+	// the chain it wrote, and every other one the scans have met. Good for
+	// the next cycle only if headers.dat still holds a chain of dag_len
+	// headers ending in dag_tip — the chain that cycle wrote.
+	dag:     Header_Dag, // owned while dag_ok
+	dag_ok:  bool,
+	dag_len: int,
+	dag_tip: [32]u8,
 }
 
 catchup_session_destroy :: proc(s: ^Catchup_Session) {
 	if s.rt != nil {
 		recent_close(s.rt)
 		s.rt = nil
+	}
+	if s.dag_ok {
+		header_dag_destroy(&s.dag)
+		s.dag_ok = false
 	}
 }
 
@@ -214,22 +232,50 @@ catchup_run :: proc(
 	// fork blocks within the reorg horizon. A fork deeper than the horizon
 	// is refused below anyway, so nothing relevant can hide in older
 	// files. This turns a full-datadir scan (minutes) into seconds.
+	//
+	// A daemon does not even do that much per block. Seeding the DAG with
+	// a chain of 900,000 headers and selecting over it again took 0.7 s,
+	// all of it before the block could be served. Its session hands the
+	// DAG of the previous cycle on instead — taken out of the session
+	// here and put back only by a cycle that completes — and selection
+	// keeps what it worked out, so a cycle pays for the headers that are
+	// new. The DAG then also holds headers a fresh one would not: blocks
+	// orphaned since, and blocks whose file has left the scan window.
+	// Both are blocks on disk that a wider scan would have found.
 	dag: Header_Dag
-	header_dag_init(&dag, allocator)
-	defer header_dag_destroy(&dag)
-
-	for &sh in old_chain {
-		e := Header_Entry {
-			hash     = sh.hash,
-			raw      = sh.raw,
-			file_no  = sh.file_no,
-			offset   = sh.offset,
-			length   = sh.length,
-			tx_count = sh.tx_count,
+	dag_carried := false
+	if session != nil && session.dag_ok {
+		dag = session.dag
+		session.dag = {}
+		session.dag_ok = false
+		n_old := len(old_chain)
+		if n_old > 0 && session.dag_len == n_old && session.dag_tip == old_chain[n_old - 1].hash {
+			dag_carried = true
+		} else {
+			header_dag_destroy(&dag)
 		}
-		copy(e.prev[:], sh.raw[4:36])
-		header_dag_add(&dag, e)
 	}
+	dag_kept := false
+	defer if !dag_kept {
+		header_dag_destroy(&dag)
+	}
+	if !dag_carried {
+		header_dag_init(&dag, allocator)
+		for &sh in old_chain {
+			e := Header_Entry {
+				hash     = sh.hash,
+				raw      = sh.raw,
+				file_no  = sh.file_no,
+				offset   = sh.offset,
+				length   = sh.length,
+				tx_count = sh.tx_count,
+			}
+			copy(e.prev[:], sh.raw[4:36])
+			header_dag_add(&dag, e)
+		}
+	}
+	// The entries this cycle's scans meet, new to the DAG or not.
+	scan_seen := make([dynamic]int, context.temp_allocator)
 
 	// A fork block that can still matter sits within the horizon. A NEW
 	// block is another matter: a node downloads blocks out of height order
@@ -255,7 +301,7 @@ catchup_run :: proc(
 		if cancelled(cancel) {
 			return Usage_Error.Cancelled
 		}
-		catchup_scan_file(&dag, &f, config_magic(cfg)) or_return
+		catchup_scan_file(&dag, &f, config_magic(cfg), &scan_seen) or_return
 		scanned += 1
 		if time.duration_seconds(time.since(last_report)) >= 5 {
 			last_report = time.now()
@@ -276,13 +322,13 @@ catchup_run :: proc(
 		if f.file_no >= window_start {
 			continue
 		}
-		if !header_dag_has_orphans(&dag, len(old_chain)) {
+		if !header_dag_has_orphans(&dag, scan_seen[:]) {
 			break
 		}
 		if cancelled(cancel) {
 			return Usage_Error.Cancelled
 		}
-		catchup_scan_file(&dag, f, config_magic(cfg)) or_return
+		catchup_scan_file(&dag, f, config_magic(cfg), &scan_seen) or_return
 		widened += 1
 	}
 	if widened > 0 {
@@ -310,6 +356,14 @@ catchup_run :: proc(
 		}
 	}
 	new_tip := len(new_chain) - 1
+	// Declared after new_chain so that it runs before new_chain is freed.
+	defer if session != nil && err == nil {
+		session.dag = dag
+		session.dag_ok = true
+		session.dag_len = len(new_chain)
+		session.dag_tip = new_chain[new_tip].hash
+		dag_kept = true
+	}
 	if new_tip != len(old_chain) - 1 {
 		log.infof("hugin: chain tip %d (indexed to %d)", new_tip, len(old_chain) - 1)
 	}
@@ -572,6 +626,19 @@ catchup_run :: proc(
 	// it when this cycle changed nothing — the common case for a daemon
 	// polling between blocks.
 	chain_unchanged := indexed == 0 && new_tip == len(old_chain) - 1 && fork == new_tip
+
+	// A daemon serves the new blocks from here, before the chain state
+	// below is synced to disk — four full syncs, half of the time between
+	// a block arriving and a subscriber hearing of it. Nothing about what
+	// is on disk or in which order changes. What is served a moment early
+	// is derived from blocks the node already has: after a crash in the
+	// gap the same blocks are indexed again to the same rows.
+	if session != nil && session.publish != nil && !chain_unchanged {
+		if report != nil {
+			report.tip_changed = indexed > 0 || report.reorg
+		}
+		session.publish(session.publish_user, new_chain, rt, report)
+	}
 	if !chain_unchanged {
 		log.infof("hugin: writing chain state (headers + checkpoint at height %d)", new_tip)
 		headers_store_write(cfg.index_dir, new_chain) or_return
@@ -1535,7 +1602,7 @@ CATCHUP_SCAN_MARGIN :: 1024
 CATCHUP_WIDEN_FILES :: 64
 
 @(private = "file")
-catchup_scan_file :: proc(dag: ^Header_Dag, f: ^Blk_File, magic: [4]u8) -> (err: Error) {
+catchup_scan_file :: proc(dag: ^Header_Dag, f: ^Blk_File, magic: [4]u8, seen: ^[dynamic]int) -> (err: Error) {
 	blkfile_map(f) or_return
 	it: Blk_Record_Iter
 	blk_record_iter_init(&it, f, magic)
@@ -1543,22 +1610,74 @@ catchup_scan_file :: proc(dag: ^Header_Dag, f: ^Blk_File, magic: [4]u8) -> (err:
 		rec, ok := blk_record_iter_next(&it)
 		if !ok {break}
 		e := header_entry_from_record(f, rec) or_return
-		header_dag_add(dag, e)
+		append(seen, header_dag_add(dag, e))
 	}
 	return it.err
 }
 
-// header_dag_has_orphans reports whether any entry from index `from` on
-// names a parent the DAG does not hold.
-@(private = "file")
-header_dag_has_orphans :: proc(dag: ^Header_Dag, from: int) -> bool {
+// header_dag_has_orphans reports whether any of the given entries — the
+// ones a cycle's scans met — names a parent the DAG does not hold.
+header_dag_has_orphans :: proc(dag: ^Header_Dag, scanned: []int) -> bool {
 	ZERO: [32]u8
-	for &e in dag.entries[min(from, len(dag.entries)):] {
+	for i in scanned {
+		e := &dag.entries[i]
 		if e.prev != ZERO && e.prev not_in dag.by_hash {
 			return true
 		}
 	}
 	return false
+}
+
+// Early_Publish is the runner's side of Catchup_Session.publish.
+Early_Publish :: struct {
+	r:         ^Catchup_Runner,
+	done:      bool, // this cycle's blocks are already being served
+	manifests: [3]Manifest_Stamp, // the main body the served generation was opened on
+}
+
+// runner_publish_early opens a generation on the chain and tier catch-up
+// has in memory and puts it in the slot. Failing is harmless: the cycle
+// goes on and the generation is opened from disk when it ends.
+runner_publish_early :: proc(user: rawptr, chain: []Stored_Header, rt: ^Recent_Tier, report: ^Catchup_Report) {
+	ep := (^Early_Publish)(user)
+	r := ep.r
+	snap, cerr := recent_clone(rt)
+	if cerr != nil {
+		return
+	}
+	chain_copy := make([]Stored_Header, len(chain))
+	if len(chain_copy) != len(chain) {
+		recent_close(snap)
+		return
+	}
+	copy(chain_copy, chain)
+	manifests := daemon_state_snapshot(r.cfg).manifests
+	new_idx, oerr := index_open(r.cfg, context.allocator, snap, chain_copy)
+	if oerr != nil {
+		log.warnf("hrafnar: could not serve the new blocks ahead of the chain-state write (%v); they follow it", oerr)
+		return
+	}
+	if cur := index_slot_get(r.slot); cur != nil {
+		index_adopt_txid_cache(new_idx, cur)
+		index_release(cur)
+	}
+	index_publish(r.slot, new_idx, r.mp)
+	ep.done = true
+	ep.manifests = manifests
+
+	sync.mutex_lock(&r.mu)
+	if report != nil {
+		for sh in report.touched {
+			r.touched[sh] = {}
+		}
+		r.tip_changed ||= report.tip_changed
+		r.reorg ||= report.reorg
+	}
+	r.refreshed = true
+	if r.wake != nil {
+		nbio.wake_up(r.wake)
+	}
+	sync.mutex_unlock(&r.mu)
 }
 
 catchup_runner_main :: proc(t: ^thread.Thread) {
@@ -1593,6 +1712,9 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 	failures := 0
 	session: Catchup_Session
 	defer catchup_session_destroy(&session)
+	early := Early_Publish{r = r}
+	session.publish = runner_publish_early
+	session.publish_user = &early
 
 	for !sync.atomic_load(&r.stop) {
 		due := time.duration_seconds(time.since(last)) >= f64(r.poll_seconds)
@@ -1616,6 +1738,7 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 		// the next block). Taken first, anything written since shows up as
 		// a change; at worst that costs one cycle that finds nothing new.
 		tip_watch_refresh(&watch, r.cfg)
+		early.done = false
 		if cerr := catchup_run(r.cfg, &rep, &r.stop, &yield, context.allocator, &session); cerr != nil && cerr != Error(Usage_Error.Cancelled) {
 			if is_fatal_catchup_error(cerr) {
 				log.errorf("hrafnar: fatal during catch-up: %v", cerr)
@@ -1649,6 +1772,11 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 		// refcounted, so in-flight requests finish against the old one.
 		refreshed := false
 		new_state := daemon_state_snapshot(r.cfg)
+		if early.done && new_state.manifests == early.manifests {
+			// The generation published during the cycle already holds
+			// everything: only the checkpoint and the log moved since.
+			state = new_state
+		}
 		if new_state != state {
 			// The new generation reads the tier from the writer's memory
 			// rather than from the log again. Same thread, nothing has
@@ -1688,13 +1816,19 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 			}
 		}
 
-		if rep.tip_changed || refreshed {
+		// What the cycle changed was announced when it was published
+		// early; announcing it again would recompute every touched
+		// subscription a second time.
+		announce := rep.tip_changed && !early.done
+		if announce || refreshed {
 			sync.mutex_lock(&r.mu)
-			for sh in rep.touched {
-				r.touched[sh] = {}
+			if announce {
+				for sh in rep.touched {
+					r.touched[sh] = {}
+				}
+				r.tip_changed = true
+				r.reorg ||= rep.reorg
 			}
-			r.tip_changed ||= rep.tip_changed
-			r.reorg ||= rep.reorg
 			r.refreshed ||= refreshed
 			// Wake the serve loop now. It otherwise notices at its next
 			// tick, up to 200 ms after the block was indexed.

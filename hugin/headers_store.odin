@@ -39,10 +39,16 @@ headers_store_write :: proc(dir: string, chain: []Stored_Header) -> (err: Error)
 
 	f := os.open(tmp_path, {.Write, .Create, .Trunc}, os.Permissions_Read_All + {.Write_User}) or_return
 
-	rec: [HEADER_RECORD_SIZE]byte
+	// Written a few thousand records at a time: one write call per record
+	// made this two seconds of system calls on a chain of 900,000 blocks.
+	BATCH :: 8192
+	buf := make([]byte, min(len(chain), BATCH) * HEADER_RECORD_SIZE, context.temp_allocator)
+	filled := 0
 	ok := true
 	oserr: os.Error
-	for &h in chain {
+	for &h, hi in chain {
+		rec := buf[filled:][:HEADER_RECORD_SIZE]
+		filled += HEADER_RECORD_SIZE
 		copy(rec[0:32], h.hash[:])
 		copy(rec[32:112], h.raw[:])
 		rec[112] = byte(h.file_no)
@@ -52,11 +58,15 @@ headers_store_write :: proc(dir: string, chain: []Stored_Header) -> (err: Error)
 		put_u32le(rec[122:], h.tx_count)
 		rec[126] = 0
 		rec[127] = 0
-		if werr := write_full(f, rec[:]); werr != nil {
+		if filled < len(buf) && hi + 1 < len(chain) {
+			continue
+		}
+		if werr := write_full(f, buf[:filled]); werr != nil {
 			oserr = werr
 			ok = false
 			break
 		}
+		filled = 0
 	}
 	if ok {
 		if serr := munin.file_sync_full(f); serr != nil {

@@ -5,7 +5,9 @@ package hugin
 // This is chain *selection*, not reorg handling: the blk files already
 // contain the answer, we just have to find the most-work tip and walk back.
 
+import "base:runtime"
 import "core:log"
+import "core:os"
 
 Header_Entry :: struct {
 	hash:    [32]u8,
@@ -169,26 +171,43 @@ work_from_bits :: proc "contextless" (bits: u32) -> u128 {
 Header_Dag :: struct {
 	entries: [dynamic]Header_Entry,
 	by_hash: map[[32]u8]int, // hash -> index into entries
+
+	// What header_dag_select_chain worked out, one slot per entry, kept
+	// so that selecting again after more entries were added costs only
+	// the new ones. Entries are never changed or removed, so an entry's
+	// cumulative work and parent, once known, stay true.
+	cumwork: [dynamic]u128,
+	state:   [dynamic]u8, // 0 unknown, 1 resolved, 2 unconnectable
+	parent:  [dynamic]i32, // of a resolved entry; -1 for a genesis
 }
 
 header_dag_init :: proc(dag: ^Header_Dag, allocator := context.allocator) {
 	dag.entries = make([dynamic]Header_Entry, allocator)
 	dag.by_hash = make(map[[32]u8]int, allocator)
+	dag.cumwork = make([dynamic]u128, allocator)
+	dag.state = make([dynamic]u8, allocator)
+	dag.parent = make([dynamic]i32, allocator)
 }
 
 header_dag_destroy :: proc(dag: ^Header_Dag) {
 	delete(dag.entries)
 	delete(dag.by_hash)
+	delete(dag.cumwork)
+	delete(dag.state)
+	delete(dag.parent)
+	dag^ = {}
 }
 
 // header_dag_add inserts an entry, ignoring duplicates (the same block can
-// appear twice in the files after a Core re-download).
-header_dag_add :: proc(dag: ^Header_Dag, e: Header_Entry) {
-	if e.hash in dag.by_hash {
-		return
+// appear twice in the files after a Core re-download), and returns where
+// the entry with that hash is.
+header_dag_add :: proc(dag: ^Header_Dag, e: Header_Entry) -> (index: int) {
+	if at, have := dag.by_hash[e.hash]; have {
+		return at
 	}
 	append(&dag.entries, e)
 	dag.by_hash[e.hash] = len(dag.entries) - 1
+	return len(dag.entries) - 1
 }
 
 // header_dag_select_chain computes cumulative work for every connectable
@@ -208,8 +227,23 @@ header_dag_select_chain :: proc(
 
 	ZERO_HASH: [32]u8
 
-	cumwork := make([]u128, n, context.temp_allocator)
-	state := make([]u8, n, context.temp_allocator) // 0 unknown, 1 resolved, 2 unconnectable
+	if n > int(max(i32)) {
+		return nil, Corruption.Bad_Header
+	}
+	known := len(dag.state)
+	if resize(&dag.cumwork, n) != nil || resize(&dag.state, n) != nil || resize(&dag.parent, n) != nil {
+		return nil, os.Error(runtime.Allocator_Error.Out_Of_Memory)
+	}
+	cumwork := dag.cumwork[:]
+	state := dag.state[:]
+	parent := dag.parent[:]
+	// Unconnectable was a verdict on the entries held then: the parent an
+	// entry was missing may be among those added since.
+	for i in 0 ..< known {
+		if state[i] == 2 {
+			state[i] = 0
+		}
+	}
 
 	stack := make([dynamic]int, context.temp_allocator)
 
@@ -233,6 +267,7 @@ header_dag_select_chain :: proc(
 			}
 			if e.prev == ZERO_HASH {
 				cumwork[i] = w
+				parent[i] = -1
 				state[i] = 1
 				resize(&stack, len(stack) - 1)
 				continue
@@ -246,6 +281,7 @@ header_dag_select_chain :: proc(
 			switch state[pi] {
 			case 1:
 				cumwork[i] = cumwork[pi] + w
+				parent[i] = i32(pi)
 				state[i] = 1
 				resize(&stack, len(stack) - 1)
 			case 2:
@@ -270,20 +306,8 @@ header_dag_select_chain :: proc(
 
 	// Walk back from the tip collecting the path.
 	path := make([dynamic]int, allocator)
-	i := best
-	for {
+	for i := best; i >= 0; i = int(parent[i]) {
 		append(&path, i)
-		e := &dag.entries[i]
-		if e.prev == ZERO_HASH {
-			break
-		}
-		pi, ok := dag.by_hash[e.prev]
-		if !ok {
-			// Unreachable: tip resolved means every ancestor resolved.
-			delete(path)
-			return nil, Corruption.Bad_Header
-		}
-		i = pi
 	}
 	// Reverse in place: genesis first.
 	for a, b := 0, len(path) - 1; a < b; a, b = a + 1, b - 1 {

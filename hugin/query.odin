@@ -162,6 +162,7 @@ index_open :: proc(
 	cfg: Config,
 	allocator := context.allocator,
 	tier: ^Recent_Tier = nil, // optional, taken over (also on failure): the tier already loaded
+	chain: []Stored_Header = nil, // optional, taken over likewise: the chain, instead of headers.dat
 ) -> (
 	idx: ^Index,
 	err: Error,
@@ -169,10 +170,12 @@ index_open :: proc(
 	cfg := config_fill_defaults(cfg)
 	if ferr := format_check(cfg); ferr != nil {
 		recent_close(tier)
+		delete(chain, allocator)
 		return nil, ferr
 	}
 	idx = new(Index, allocator)
 	idx.recent = tier
+	idx.chain = chain
 	idx.cfg = cfg
 	idx.allocator = allocator
 	idx.file_index = make(map[u32]int, allocator)
@@ -195,7 +198,9 @@ index_open :: proc(
 	idx.db_history = munin.db_open(fmt.tprintf("%s/history", cfg.index_dir), allocator, true, cfg.cache_bytes) or_return
 	idx.db_txloc = munin.db_open(fmt.tprintf("%s/txloc", cfg.index_dir), allocator, true, cfg.cache_bytes) or_return
 	idx.db_spends = munin.db_open(fmt.tprintf("%s/spends", cfg.index_dir), allocator, true, cfg.cache_bytes) or_return
-	idx.chain = headers_store_read(cfg.index_dir, allocator) or_return
+	if idx.chain == nil {
+		idx.chain = headers_store_read(cfg.index_dir, allocator) or_return
+	}
 
 	idx.files = blkfile_enumerate(cfg.datadir, allocator) or_return
 	for &f, i in idx.files {

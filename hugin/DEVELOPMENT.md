@@ -326,6 +326,35 @@ On each catch-up cycle:
 
 `HORIZON` is configurable so the failure threshold is an operator decision.
 
+### 5.3.1 What a daemon keeps between cycles
+
+A one-shot `catchup` starts each cycle from the files: it reads `headers.dat`, seeds the DAG
+with it, replays `recent.log`, selects the chain. On a chain of 900,000 headers that is most
+of a second per block, all of it before the block can be served. The daemon's writer keeps a
+`Catchup_Session` instead:
+
+- **The recent tier**, reused only while `recent.log` is the length the tier was built from.
+- **The header DAG** with what chain selection worked out (cumulative work and parent per
+  entry), reused only while `headers.dat` holds the chain the previous cycle wrote — same
+  length, same tip hash. Selection then costs the headers that are new. "Unconnectable" is
+  the one verdict not kept: a missing parent may have arrived since.
+
+A cycle takes both out of the session and puts them back only when it completes, so a
+failed cycle is always followed by one that starts from the files. Nothing carried may
+change a result; `tests/hugin/session_test.odin` runs the same blocks through a
+session-keeping writer and through fresh cycles and compares the files they leave.
+
+The cost is memory: the DAG is roughly 250 bytes per header, about 220 MB on a full chain.
+
+### 5.3.2 Serving a block before the chain state is written
+
+Once a cycle's blocks are in the tier and appended to `recent.log`, the daemon opens a new
+index generation on the chain and tier it holds in memory and publishes it; `headers.dat`
+and `CHECKPOINT` are written and synced after that. The order of writes on disk is
+unchanged, and so is what recovery sees after a crash at any point. What is served a
+moment early is derived from blocks the node already has on disk; after a crash in the gap
+the same blocks are indexed again to the same rows.
+
 ### 5.4 Startup check
 
 Read `CHECKPOINT`. Verify the recorded `block_hash` is still on the most-work chain at the
