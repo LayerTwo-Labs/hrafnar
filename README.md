@@ -885,8 +885,8 @@ Security reports: [`SECURITY.md`](SECURITY.md).
 
 ## Status
 
-**On mainnet.** Run against Bitcoin mainnet and checked end to end with real wallets
-over both protocols. These figures were measured on a 12-core EPYC with NVMe, before
+**On mainnet.** Run against Bitcoin mainnet and eCash mainnet, and checked end to end
+with real wallets over both protocols. These figures were measured on a 12-core EPYC with NVMe, before
 the serving work described under [Benchmarks](#benchmarks); they have not been taken
 again since, so the serving numbers are a floor rather than the current state:
 
@@ -905,12 +905,10 @@ time and on new-block latency. Measured on one macOS laptop.
 
 **eCash.** Mainnet, signet and regtest are supported alongside Bitcoin: the network
 magic and ports, Bitcoin's address formats, and per-block ASERT difficulty — see
-[Running against eCash](#running-against-ecash). Covered by tests; not yet run against
-a full eCash mainnet datadir.
+[Running against eCash](#running-against-ecash).
 
-**Not yet done.** The current code has not been run against a full mainnet chain, and
-on Linux it has only been through the test suites in CI — no benchmark and no
-long-running daemon there yet.
+**Not yet done.** The serving changes benchmarked above have not yet been run against
+a full mainnet chain; the mainnet figures here predate them.
 
 Deliberately not included: TLS (front with stunnel/nginx), Electrum peer federation, and
 any second consumer for Munin — the storage engine generalises when something real needs
