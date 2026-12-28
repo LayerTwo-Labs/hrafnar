@@ -145,7 +145,7 @@ Answers "everything that ever touched this address."
 
 **Value, 8 bytes:** amount in satoshis, `u64` LE. Always positive; `direction` carries the sign.
 
-Munin config: `filter_prefix_len = 32`, `key_only = false`, `bucket_bits = 12`.
+Munin config: `filter_prefix_len = 32` (8 on a compact index, in all three keyspaces), `key_only = false`, `bucket_bits = 12`.
 
 Big-endian on height and txnum is what makes a prefix scan return history in chronological
 order for free.
@@ -346,7 +346,14 @@ hugin outpoint <txid>:<vout>
 
 `balance` seeks `scripthash` in the history keyspace and scans forward while the 32-byte prefix
 matches, accumulating funding minus spends. `history` does the same and emits rows. Both merge
-the recent tier, so unconfirmed-by-horizon blocks are included.
+the recent tier, so unconfirmed-by-horizon blocks are included. The scan hands the scripthash to
+Munin as its prefix, so runs whose filter rules the address out are never opened. (A compact
+index keys on 8 bytes of the hash and builds its filters over those 8; compact indexes built
+before that was so have whole-key filters, and their scans read every run in the bucket.)
+
+`--limit N` stops taking new blocks once N rows are out; the block it is reached in is returned
+whole. The only cursor is `--from HEIGHT`, so a page cut inside a block could not be continued:
+the next page is `--from <last height + 1>`.
 
 Address → scripthash derivation must handle P2PKH, P2SH, P2WPKH, P2WSH, and P2TR. Accepting a
 raw scripthash directly is useful for debugging and for scripts that already have one.

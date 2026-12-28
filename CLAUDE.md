@@ -58,6 +58,8 @@ hrafnar/
     ingest.odin             bucket ingest path
     varint.odin
     crc.odin                CRC32C
+    sync_darwin.odin        file_sync_full: F_FULLFSYNC at commit points (macOS)
+    sync_other.odin         file_sync_full: fsync everywhere else
   hugin/
     DEVELOPMENT.md          row schemas, build pipeline, reorg design
     hugin.odin              package entry, config
@@ -73,6 +75,7 @@ hrafnar/
     recent.odin             reorg-horizon tier and its append log
     catchup.odin            incremental indexing, reorg detection and unwind
     query.odin              balance, history, tx lookup
+    lock.odin               the single-writer lock on an index directory
   cmd/
     hugin/                  CLI
   tests/

@@ -262,6 +262,8 @@ hrafnar balance  1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa          # base58 too
 hrafnar balance  <64-hex-char scripthash>                    # or raw scripthash
 
 hrafnar history  <address> [--from 800000] [--limit 50]  # txid, direction, amount
+                                 # a page ends on a block boundary (so it may run a
+                                 # little past --limit); next page: --from <last height + 1>
 hrafnar utxos    <address>       # unspent outputs + total
 hrafnar tx       <txid>          # height, size
 hrafnar tx       <txid> --raw    # full transaction hex
@@ -338,6 +340,29 @@ Unlike the Electrum server, the esplora API is **off by default** — turn it on
 want it.
 
 ## When something goes wrong
+
+**`Index_Locked`.** Another hrafnar process is already writing to this index. Exactly one
+writer is allowed at a time — the daemon, or a one-shot `index` / `catchup` — because two
+of them delete each other's uncommitted files. Stop the daemon before running `catchup`
+by hand or from cron. Query commands (`balance`, `history`, `tx`, …) never take the lock
+and never modify the index, so they are always safe beside a running daemon.
+
+**`hrafnar index` refuses with `Bad_Config` and "an index already exists".** A bulk build
+only starts in an empty index directory; it will not overwrite one. Use `catchup` (or the
+daemon) to bring an existing index up to date, or delete the directory to rebuild.
+
+**`Bad_Merkle_Root`.** A block's transactions do not hash to the merkle root in its
+header: the block data on disk is damaged, or was read while the node was still writing
+it. Nothing from that block is indexed. The daemon retries on its next cycle and logs at
+error level if it keeps failing; a block that fails every time means the node's blk files
+need repair (`-reindex`).
+
+**"finishing an interrupted promotion" / "the recent tier ends at height N but the
+checkpoint is at M".** hrafnar was stopped or lost power at an awkward moment, or
+`recent.log` was damaged. Both are repaired automatically at the next catch-up — the first
+by completing the half-written step, the second by re-indexing the missing blocks from the
+node's block files. Until then query commands refuse to answer rather than answer from a
+half-updated index.
 
 **Memory climbing over days, or the daemon dying with no error at all.** Check the run
 count in the refresh line — `index refreshed, tip N (M history runs, rss X MB)`. Every
@@ -490,6 +515,7 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;esplora = on                         ; esplora-compatible HTTP API (default off)
 ;esplora_bind = 127.0.0.1:3000
 ;query_workers = 8                    ; query threads (default: half the cores, min 4)
+;cache_mb = 256                       ; block cache per database handle, MiB (see hrafnar.config.example)
 ```
 
 **Memory:** the build sizes its thread pools from available memory, not the core count.
@@ -555,11 +581,22 @@ Wait for `getchainstates` to report a single fully validated chainstate before r
 `hrafnar index`.
 
 **What the fork changes, and why none of it reaches the index.** The difficulty resets
-at the fork block and then retargets every 288 blocks; hrafnar selects the chain by
-cumulative work and never checks nBits against a schedule. Replay protection makes
+at the fork block, retargets every 288 blocks, and from height **987,840** adjusts on
+every block (ASERT, aserti3-2d); hrafnar selects the chain by cumulative work, summed
+from each header's own nBits, and never checks nBits against a schedule. Coinbases from
+that same height need 4,032 confirmations to spend instead of 100; hrafnar reports
+balances and UTXOs without a maturity check, so wallets must apply that rule themselves.
+Replay protection makes
 `nLockTime = 499999998` always-final; it is just a field to hrafnar. A fixed set of
 "repurpose" transactions skip script checks in the node; they are ordinary transactions
 in ordinary blocks and index like any other. `OP_DRIVECHAIN` is covered below.
+
+**Run node 1.4.0 or newer before height 987,840.** ASERT shipped in 1.3.0 and the longer
+coinbase maturity in 1.4.0; an older node can follow a chain the network rejects.
+hrafnar does not validate blocks and does not ask the node which ones it rejected: it
+follows the most-work chain in the `blk*.dat` files, and those can include a block the
+node stored and then found invalid. If that branch has the most work, hrafnar shows it
+until the valid chain overtakes it.
 
 **The fork's other networks.** `ecash-signet` (default challenge, magic `b39e0026`,
 RPC 38532) and `ecash-regtest` (`eca5b134`, RPC 18643) are built in. The fork also has
@@ -609,7 +646,8 @@ truncate-and-reindex.
 
 The daemon separates work that must never block serving. Chain indexing and mempool
 syncing each run on their own thread; queries execute on a worker pool (`query_workers`,
-default half the cores); and the I/O thread does nothing but read requests, write
+default half the cores) — including the status recomputed for each subscribed address
+when a block arrives — and the I/O thread does nothing but read requests, write
 responses, and push notifications. Index generations are reference-counted, so a request
 that started before a new block finishes against the index it began with, and the swap is
 atomic. A fault inside a request handler aborts *that request* — the client gets an
