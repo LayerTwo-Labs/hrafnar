@@ -526,3 +526,179 @@ test_build_worker_count_respects_memory :: proc(t: ^testing.T) {
 	// Unknown sizes must not collapse the pool.
 	testing.expect_value(t, hugin.workers_for_memory_for_test(big, 12, 0, 0, "phase 3"), 12)
 }
+
+// Phase 1 obeys the memory budget too: buffers shrink first, workers are
+// cut only when the smallest buffers do not fit, and there is always one.
+@(test)
+test_phase1_memory_plan :: proc(t: ^testing.T) {
+	MB :: 1 << 20
+	PER_FULL :: 48 * MB + 3 * 2 * 64 * MB // one worker at full-size buffers
+	w_roomy, b_roomy, w_mid, b_mid, w_tight, b_tight, w_none, b_none: int
+	{
+		// Muted: the plan logs what it decided. Assertions stay outside —
+		// the test runner reports failures through the logger.
+		ctx := context
+		ctx.logger = log.nil_logger()
+		context = ctx
+		w_roomy, b_roomy = hugin.p1_plan_for_test(hugin.Config{memory_budget = 64 * 1024}, 16)
+		w_mid, b_mid = hugin.p1_plan_for_test(hugin.Config{memory_budget = 4096}, 16)
+		w_tight, b_tight = hugin.p1_plan_for_test(hugin.Config{memory_budget = 512}, 64)
+		w_none, b_none = hugin.p1_plan_for_test(hugin.Config{memory_budget = 16}, 64)
+	}
+
+	// Room for everything: nothing changes.
+	testing.expect_value(t, w_roomy, 16)
+	testing.expect_value(t, b_roomy, 64 * MB)
+
+	// 4 GB for 16 workers (full size would be ~6.9 GB): every worker
+	// stays, with smaller buffers, and the plan fits the budget.
+	testing.expect(t, 16 * PER_FULL > 4096 * MB, "the case must not fit at full size")
+	testing.expect_value(t, w_mid, 16)
+	testing.expectf(t, b_mid >= 8 * MB && b_mid < 64 * MB, "buffer %d MB", b_mid / MB)
+	testing.expect(t, w_mid * (48 * MB + 6 * b_mid) <= 4096 * MB, "the plan must fit the budget")
+
+	// 512 MB for 64 workers: smallest buffers, fewer workers, still fits.
+	testing.expect_value(t, b_tight, 8 * MB)
+	testing.expectf(t, w_tight >= 1 && w_tight < 64, "%d workers", w_tight)
+	testing.expect(t, w_tight * (48 * MB + 6 * b_tight) <= 512 * MB, "the plan must fit the budget")
+
+	// Nothing fits: one worker, never zero.
+	testing.expect_value(t, w_none, 1)
+	testing.expect_value(t, b_none, 8 * MB)
+}
+
+// A coinbase that repeats an earlier coinbase's txid (possible before
+// BIP-30; two such pairs are in Bitcoin's chain and in every chain forked
+// from it) overwrites the earlier outputs. Only the later one is money:
+// the address holds one reward, not two, and spending it leaves nothing.
+@(private = "file")
+duplicate_coinbase_case :: proc(t: ^testing.T, compact: bool) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+	w.cfg.compact = compact
+
+	COIN :: u64(100_000_000)
+	sbufA, sbufB, sbufC: [22]byte
+	script_twin := bb_script(0x9A, sbufA[:])
+	script_other := bb_script(0x9B, sbufB[:])
+	script_dest := bb_script(0x9C, sbufC[:])
+	sh_twin := hugin.scripthash(script_twin)
+	sh_dest := hugin.scripthash(script_dest)
+
+	h0, _ := world_coinbase(t, &w, {}, script_other, 1)
+	h1, twin_a := world_coinbase(t, &w, h0, script_twin, 77)
+	h2, _ := world_coinbase(t, &w, h1, script_other, 3)
+	h3, twin_b := world_coinbase(t, &w, h2, script_twin, 77) // same bytes, same txid
+	testing.expect(t, twin_a == twin_b, "fixture: the two coinbases must share a txid")
+	h4, _ := world_coinbase(t, &w, h3, script_other, 5)
+	h5, _ := world_coinbase(t, &w, h4, script_other, 6)
+	h6, _ := world_coinbase(t, &w, h5, script_other, 7)
+	world_flush(t, &w)
+	// Horizon 2: the bulk build's main body covers heights 0..4, both twins.
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	expect_balance(t, w.cfg, sh_twin, i64(50 * COIN)) // one reward, not two
+	{
+		idx, oerr := hugin.index_open(w.cfg)
+		testing.expect_value(t, oerr, nil)
+		if oerr == nil {
+			_, height, found, terr := hugin.query_tx(idx, twin_a)
+			testing.expect_value(t, terr, nil)
+			testing.expect(t, found, "the duplicated coinbase must be locatable")
+			testing.expect_value(t, height, u32(3)) // the later one
+			hugin.index_close(idx)
+		}
+	}
+
+	// Spend it: nothing may be left behind on the address.
+	cb7, _ := bb_tx(nil, {{50 * COIN, script_other}}, 8)
+	append(&w.tx_raws, cb7)
+	spend, _ := bb_tx({{prev = {twin_a, 0}}}, {{50 * COIN, script_dest}})
+	append(&w.tx_raws, spend)
+	blk7, _ := bb_block(h6, {cb7, spend}, 8)
+	append(&w.blocks, blk7)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_twin, 0)
+	expect_balance(t, w.cfg, sh_dest, i64(50 * COIN))
+}
+
+@(test)
+test_duplicate_coinbase_counts_once :: proc(t: ^testing.T) {
+	duplicate_coinbase_case(t, false)
+}
+
+@(test)
+test_duplicate_coinbase_counts_once_compact :: proc(t: ^testing.T) {
+	duplicate_coinbase_case(t, true)
+}
+
+// One bad block among many files: the build reports THAT failure — not
+// the "cancelled" of the tasks that stopped because of it — and whichever
+// worker reached it, the answer is the same.
+@(test)
+test_build_reports_the_failure_not_the_cancellations :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+	w.cfg.workers = 4
+
+	sbufA: [22]byte
+	script_a := bb_script(0x5E, sbufA[:])
+	prev: [32]u8
+	N :: 60
+	for i in 0 ..< N {
+		prev, _ = world_coinbase(t, &w, prev, script_a, u32(i + 1))
+	}
+	// Damage one transaction in the middle of the chain: the block still
+	// parses, its header is untouched (so it stays on the chain), and its
+	// merkle root no longer matches.
+	bad := w.blocks[N / 2]
+	bad[len(bad) - 10] ~= 0xFF
+	bb_write_blkfiles(t, w.datadir, w.blocks[:], 1) // one block per file: N tasks
+
+	err: hugin.Error
+	{
+		ctx := context
+		ctx.logger = log.nil_logger() // the failure logs at error level
+		context = ctx
+		err = hugin.build_index(w.cfg)
+	}
+	testing.expect_value(t, err, hugin.Error(hugin.Corruption.Bad_Merkle_Root))
+}
+
+// FORMAT and CHAIN are replaced whole or not at all: what is read back is
+// what was written, nothing is left beside it, a leftover from an
+// interrupted write is neither read nor in the way, and a write that
+// cannot happen leaves the existing file as it was.
+@(test)
+test_format_and_chain_markers_are_replaced_atomically :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "hugin_marker_*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {os.remove_all(dir); delete(dir)}
+
+	testing.expect_value(t, hugin.format_write(dir, true), nil)
+	testing.expect_value(t, hugin.format_read(dir), true)
+	testing.expect_value(t, hugin.format_write(dir, false), nil)
+	testing.expect_value(t, hugin.format_read(dir), false)
+
+	// An interrupted earlier write left its temporary file behind.
+	stale := fmt.tprintf("%s/%s.tmp", dir, hugin.FORMAT_FILE_NAME)
+	testing.expect_value(t, os.write_entire_file(stale, "compact\n"), nil)
+	testing.expect_value(t, hugin.format_read(dir), false) // not read
+	testing.expect_value(t, hugin.format_write(dir, true), nil) // not in the way
+	testing.expect_value(t, hugin.format_read(dir), true)
+	testing.expect(t, !os.exists(stale), "the temporary file must not outlive the write")
+
+	testing.expect_value(t, hugin.chain_id_write(dir, {0xE3, 0xE1, 0xF3, 0xE8}), nil)
+	data, rerr := os.read_entire_file(fmt.tprintf("%s/%s", dir, hugin.CHAIN_FILE_NAME), context.temp_allocator)
+	testing.expect_value(t, rerr, nil)
+	testing.expect_value(t, string(data), "e3e1f3e8\n")
+
+	// A write that cannot happen reports it and changes nothing.
+	missing := fmt.tprintf("%s/not-there", dir)
+	testing.expect(t, hugin.format_write(missing, false) != nil, "writing into a missing directory must fail")
+	testing.expect_value(t, hugin.format_read(dir), true)
+}

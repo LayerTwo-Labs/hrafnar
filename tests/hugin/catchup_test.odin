@@ -279,17 +279,15 @@ test_promotion_crash_reconcile :: proc(t: ^testing.T) {
 	append(&crashed, ..post_log)
 	testing.expect_value(t, os.write_entire_file(log_path, crashed[:]), nil)
 
-	// Sanity: with the overlap in place, a balance query must fail loudly
-	// with Duplicate_Key (never a silent wrong answer).
-	{
-		idx, oerr := hugin.index_open(w.cfg)
-		testing.expect_value(t, oerr, nil)
-		if oerr == nil {
-			_, berr := hugin.query_balance(idx, sh_a)
-			testing.expect(t, berr != nil, "overlapping tiers must error, not lie")
-			hugin.index_close(idx)
-		}
-	}
+	// A reader opening the index in this state (it can: the CLI opens it
+	// directly beside a daemon that is between commit and drop) must not
+	// see those blocks twice. It hides the promoted ones from its own view
+	// of the tier and answers correctly, without touching the log.
+	expect_balance(t, w.cfg, sh_a, i64(6 * 50 * COIN))
+	still, serr := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, len(still), len(crashed))
+	delete(still)
 
 	// The next catch-up heals it...
 	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
@@ -498,6 +496,12 @@ test_catchup_runner_thread :: proc(t: ^testing.T) {
 	idx, oerr := hugin.index_open(w.cfg)
 	testing.expect_value(t, oerr, nil)
 	if oerr != nil {return}
+	// The slot owns the reference index_open returned and drops it when
+	// the runner publishes a newer generation. This test keeps using the
+	// old one afterwards, so it must hold its own — without it the checks
+	// at the end read a closed index.
+	hugin.index_acquire(idx)
+	defer hugin.index_release(idx)
 	slot := hugin.Index_Slot{cur = idx}
 	defer hugin.index_slot_swap(&slot, nil)
 	start_tip := hugin.index_tip_height(idx)
@@ -586,6 +590,12 @@ test_catchup_memory_bounded :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
+	// It stands in for a temp allocator, which nobody frees piecemeal:
+	// release what it still holds, so the runner's leak report for this
+	// test means something.
+	defer for _, entry in track.allocation_map {
+		mem.free(entry.memory, track.backing)
+	}
 	{
 		ctx := context
 		ctx.allocator = mem.tracking_allocator(&track)
@@ -642,6 +652,12 @@ test_recent_append_allocation_is_linear :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
+	// It stands in for a temp allocator, which nobody frees piecemeal:
+	// release what it still holds, so the runner's leak report for this
+	// test means something.
+	defer for _, entry in track.allocation_map {
+		mem.free(entry.memory, track.backing)
+	}
 
 	{
 		ctx := context
@@ -776,6 +792,12 @@ test_compaction_sweep_allocation_bounded :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
+	// It stands in for a temp allocator, which nobody frees piecemeal:
+	// release what it still holds, so the runner's leak report for this
+	// test means something.
+	defer for _, entry in track.allocation_map {
+		mem.free(entry.memory, track.backing)
+	}
 
 	for i in 0 ..< CYCLES {
 		cb, _ := bb_tx(nil, outs[:], u32(200 + i))
@@ -1073,6 +1095,12 @@ test_txid_cache_survives_index_refresh :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
+	// It stands in for a temp allocator, which nobody frees piecemeal:
+	// release what it still holds, so the runner's leak report for this
+	// test means something.
+	defer for _, entry in track.allocation_map {
+		mem.free(entry.memory, track.backing)
+	}
 	tracked := mem.tracking_allocator(&track)
 
 	want := [32]u8{}
@@ -1114,4 +1142,622 @@ test_txid_cache_survives_index_refresh :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, leaked == 0, "%d bytes leaked across the cache handover", leaked)
 	testing.expectf(t, len(track.bad_free_array) == 0, "%d bad frees during the cache handover", len(track.bad_free_array))
+}
+
+// One writer per index. A second `index`/`catchup`/daemon on the same
+// directory deletes the first one's uncommitted runs, so it must be
+// refused outright — and the lock must be free again the moment the holder
+// lets go, with nothing to clean up.
+@(test)
+test_index_writer_lock_is_exclusive :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "hugin_lock_*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {os.remove_all(dir); delete(dir)}
+
+	first, ferr := hugin.index_lock_acquire(dir)
+	testing.expect_value(t, ferr, nil)
+	serr: hugin.Error
+	{
+		ctx := context
+		ctx.logger = log.nil_logger() // the refusal logs at error level
+		context = ctx
+		second: hugin.Index_Lock
+		second, serr = hugin.index_lock_acquire(dir)
+		hugin.index_lock_release(&second)
+	}
+	// Asserted outside the muted block: failures are reported through
+	// context.logger, so inside it they would vanish.
+	testing.expect_value(t, serr, hugin.Error(hugin.Usage_Error.Index_Locked))
+	hugin.index_lock_release(&first)
+
+	third, terr := hugin.index_lock_acquire(dir)
+	testing.expect_value(t, terr, nil)
+	hugin.index_lock_release(&third)
+}
+
+// Opening an index to query it must leave it byte-for-byte alone. The CLI
+// opens the index directly whenever the daemon's socket does not answer in
+// time, so a query can run beside a live writer: a half-written append to
+// recent.log is not a torn tail to "repair", and a run file missing from
+// the manifest is not an orphan to delete.
+@(test)
+test_index_open_modifies_nothing :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+
+	sbufA: [22]byte
+	COIN :: u64(100_000_000)
+	script_a := bb_script(0x9A, sbufA[:])
+	sh_a := hugin.scripthash(script_a)
+	h0, _ := world_coinbase(t, &w, {}, script_a, 1)
+	h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+	h2, _ := world_coinbase(t, &w, h1, script_a, 3)
+	_, _ = world_coinbase(t, &w, h2, script_a, 4)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	// What a reader could see mid-write: a partial record after the last
+	// good one, and a run the writer has not committed yet.
+	log_path := fmt.tprintf("%s/recent.log", w.index_dir)
+	good, rerr := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	defer delete(good)
+	torn := make([dynamic]byte)
+	defer delete(torn)
+	append(&torn, ..good)
+	append(&torn, ..good[:min(len(good), 60)]) // a record header and a little payload
+	testing.expect_value(t, os.write_entire_file(log_path, torn[:]), nil)
+
+	pending := fmt.tprintf("%s/history/7fffffff.run", w.index_dir)
+	testing.expect_value(t, os.write_entire_file(pending, []byte{1, 2, 3, 4}), nil)
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	bal, berr := hugin.query_balance(idx, sh_a)
+	testing.expect_value(t, berr, nil)
+	testing.expect_value(t, bal, i64(4 * 50 * COIN))
+	hugin.index_close(idx)
+
+	after, aerr := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, aerr, nil)
+	defer delete(after)
+	testing.expect_value(t, len(after), len(torn))
+	_, perr := os.stat(pending, context.temp_allocator)
+	testing.expect(t, perr == nil, "index_open deleted a run file it does not own")
+
+	// The writer is the one that repairs: the next catch-up truncates the
+	// tail and clears the orphan.
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	repaired, perr2 := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, perr2, nil)
+	defer delete(repaired)
+	testing.expect_value(t, len(repaired), len(good))
+	_, perr3 := os.stat(pending, context.temp_allocator)
+	testing.expect(t, perr3 != nil, "catch-up should have removed the orphan run")
+	expect_balance(t, w.cfg, sh_a, i64(4 * 50 * COIN))
+}
+
+// A tier block the checkpoint does not know about must still be unwound
+// when it is reorged out.
+//
+// A cycle appends to recent.log first and writes headers.dat and the
+// checkpoint last. Interrupt it in between (a crash, or just ENOSPC on the
+// headers rewrite) and the tier is ahead of both. If that block is then
+// replaced, the fork point equals the stale checkpoint, so the
+// checkpoint-driven unwind had nothing to do: the orphaned block stayed in
+// the tier, its coins were served, the replacement blocks were dropped on
+// the next open, and promotion later made all of it permanent.
+@(test)
+test_catchup_unwinds_tier_block_ahead_of_checkpoint :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 3)
+	defer world_destroy(&w)
+
+	COIN :: u64(100_000_000)
+	sbufA, sbufF, sbufG: [22]byte
+	script_a := bb_script(0x5A, sbufA[:])
+	script_f := bb_script(0x5F, sbufF[:])
+	script_g := bb_script(0x5B, sbufG[:])
+	sh_a := hugin.scripthash(script_a)
+	sh_f := hugin.scripthash(script_f)
+	sh_g := hugin.scripthash(script_g)
+
+	h0, _ := world_coinbase(t, &w, {}, script_a, 1)
+	h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+	h2, _ := world_coinbase(t, &w, h1, script_a, 3)
+	h3, _ := world_coinbase(t, &w, h2, script_a, 4)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	// The pre-crash state to restore: chain and checkpoint at height 3.
+	before, berr := hugin.headers_store_read(w.index_dir, context.allocator)
+	testing.expect_value(t, berr, nil)
+	defer delete(before)
+	testing.expect_value(t, len(before), 4)
+
+	// Height 4 pays F and reaches the tier...
+	_, _ = world_coinbase(t, &w, h3, script_f, 5)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_f, i64(50 * COIN))
+
+	// ...but the cycle "died" before headers.dat and the checkpoint.
+	testing.expect_value(t, hugin.headers_store_write(w.index_dir, before), nil)
+	testing.expect_value(t, hugin.checkpoint_write(w.index_dir, 3, before[3].hash), nil)
+
+	// Height 4 is replaced by a heavier 4' and 5', paying G.
+	HEAVY :: u32(0x1f00ffff)
+	h4b, _ := world_coinbase(t, &w, h3, script_g, 6, HEAVY)
+	_, _ = world_coinbase(t, &w, h4b, script_g, 7, HEAVY)
+	world_flush(t, &w)
+
+	rep: hugin.Catchup_Report
+	rep.touched = make(map[[32]u8]struct {})
+	defer delete(rep.touched)
+	testing.expect_value(t, hugin.catchup_run(w.cfg, &rep), nil)
+	testing.expect(t, rep.reorg, "the unwind must be reported as a reorg")
+
+	// Twice: the damage used to surface on the reopen after the cycle.
+	for _ in 0 ..< 2 {
+		expect_balance(t, w.cfg, sh_f, 0)
+		expect_balance(t, w.cfg, sh_g, i64(2 * 50 * COIN))
+		expect_balance(t, w.cfg, sh_a, i64(4 * 50 * COIN))
+		testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	}
+
+	// The tier holds the real chain's blocks, contiguous to the tip.
+	rt, rerr := hugin.recent_open(w.index_dir)
+	testing.expect_value(t, rerr, nil)
+	if rerr != nil {return}
+	defer hugin.recent_close(rt)
+	chain, cerr := hugin.headers_store_read(w.index_dir, context.allocator)
+	testing.expect_value(t, cerr, nil)
+	defer delete(chain)
+	testing.expect_value(t, len(chain), 6)
+	for b in rt.blocks {
+		testing.expectf(t, chain[b.height].hash == b.hash, "tier block %d is not on the indexed chain", b.height)
+	}
+	if len(rt.blocks) > 0 {
+		testing.expect_value(t, rt.blocks[len(rt.blocks) - 1].height, u32(5))
+	}
+}
+
+// Running `index` over an existing index must fail without changing it.
+// It used to rewrite the FORMAT and CHAIN guard files (and headers.dat)
+// before failing, so afterwards a config for the WRONG format or chain
+// opened the old data without complaint — the exact misread the guards
+// exist to prevent.
+@(test)
+test_build_refuses_existing_index_untouched :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+
+	COIN :: u64(100_000_000)
+	sbufA: [22]byte
+	script_a := bb_script(0x6A, sbufA[:])
+	sh_a := hugin.scripthash(script_a)
+	h0, _ := world_coinbase(t, &w, {}, script_a, 1)
+	h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+	h2, _ := world_coinbase(t, &w, h1, script_a, 3)
+	_, _ = world_coinbase(t, &w, h2, script_a, 4)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	other_format := w.cfg
+	other_format.compact = true
+	other_chain := w.cfg
+	other_chain.network = .Ecash
+	// Results are collected under a muted logger and asserted afterwards:
+	// the test runner reports failures THROUGH context.logger, so an
+	// expectation inside the muted block could never fail.
+	build_format, build_chain, check_format, check_chain, build_same: hugin.Error
+	{
+		ctx := context
+		ctx.logger = log.nil_logger() // the refusals log at error level
+		context = ctx
+		build_format = hugin.build_index(other_format)
+		build_chain = hugin.build_index(other_chain)
+		check_format = hugin.format_check(other_format)
+		check_chain = hugin.chain_id_check(other_chain)
+		build_same = hugin.build_index(w.cfg)
+	}
+	refused := hugin.Error(hugin.Usage_Error.Bad_Config)
+	testing.expect_value(t, build_format, refused)
+	testing.expect_value(t, build_chain, refused)
+	// The guards still describe the index that is actually there.
+	testing.expect_value(t, check_format, refused)
+	testing.expect_value(t, check_chain, refused)
+	// Same config again is refused too: a rebuild needs a fresh directory.
+	testing.expect_value(t, build_same, refused)
+	testing.expect_value(t, hugin.format_check(w.cfg), nil)
+	testing.expect_value(t, hugin.chain_id_check(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_a, i64(4 * 50 * COIN))
+}
+
+// A cycle that only compacts must not break the index generation being
+// served. Catch-up merges runs through its own storage handles, so it used
+// to delete files the serving generation still listed (and opens lazily):
+// every address in a merged bucket then failed with Not_Exist — and since
+// such a cycle moves neither checkpoint nor recent.log, no new generation
+// was published until the next block arrived.
+@(test)
+test_compaction_cycle_keeps_served_index_working :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 1) // horizon 1: every cycle promotes
+	defer world_destroy(&w)
+
+	COIN :: u64(100_000_000)
+	NSCRIPTS :: 24
+	sbufs: [NSCRIPTS][22]byte
+	scripts: [NSCRIPTS][]byte
+	shs: [NSCRIPTS][32]u8
+	for i in 0 ..< NSCRIPTS {
+		scripts[i] = bb_script(u8(0x40 + i), sbufs[i][:])
+		shs[i] = hugin.scripthash(scripts[i])
+	}
+	outs := make([dynamic]BB_Output, context.allocator)
+	defer delete(outs)
+	for i in 0 ..< NSCRIPTS {
+		append(&outs, BB_Output{2 * COIN, scripts[i]})
+	}
+
+	cb0, _ := bb_tx(nil, outs[:], 1)
+	append(&w.tx_raws, cb0)
+	blk0, prev := bb_block({}, {cb0}, 1)
+	append(&w.blocks, blk0)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	// Build compaction debt: each cycle promotes a block and is allowed to
+	// merge at most one bucket.
+	yields := 0
+	y := hugin.Yield_Check {
+		fn   = always_yield,
+		user = &yields,
+	}
+	CYCLES :: 9
+	for i in 0 ..< CYCLES {
+		cb, _ := bb_tx(nil, outs[:], u32(700 + i))
+		append(&w.tx_raws, cb)
+		blk, h := bb_block(prev, {cb}, u32(700 + i))
+		append(&w.blocks, blk)
+		prev = h
+		world_flush(t, &w)
+		testing.expect_value(t, hugin.catchup_run(w.cfg, nil, nil, &y), nil)
+	}
+
+	// The generation a daemon would be serving, opened before the sweep.
+	serving, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	before := hugin.daemon_state_snapshot(w.cfg)
+
+	// An idle cycle: no new block, a full sweep.
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	after := hugin.daemon_state_snapshot(w.cfg)
+	testing.expect(t, after != before, "a compaction-only cycle must be visible as a state change, or the daemon never reopens the index")
+	testing.expect(t, after.cp_height == before.cp_height && after.recent_len == before.recent_len, "fixture: the cycle was meant to compact only")
+
+	want := i64(u64(1 + CYCLES) * 2 * COIN)
+	for i in 0 ..< NSCRIPTS {
+		bal, berr := hugin.query_balance(serving, shs[i])
+		testing.expectf(t, berr == nil, "served generation broke after a compaction cycle: script %d: %v", i, berr)
+		testing.expect_value(t, bal, want)
+	}
+	hugin.index_close(serving)
+
+	// The next cycle clears the retired files; a fresh generation is whole.
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	for i in 0 ..< NSCRIPTS {
+		expect_balance(t, w.cfg, shs[i], want)
+	}
+}
+
+// Block contents must match the header that chain selection trusted. One
+// flipped bit in an output amount still parses perfectly; without the
+// merkle check it went straight into a balance. Both indexing paths — the
+// bulk build and catch-up — must refuse it.
+@(test)
+test_indexing_rejects_block_not_matching_its_header :: proc(t: ^testing.T) {
+	COIN :: u64(100_000_000)
+	sbufA: [22]byte
+	script_a := bb_script(0x2A, sbufA[:])
+
+	// Flip one bit of the first output's amount in block `which`.
+	corrupt :: proc(w: ^Catchup_World, which: int) {
+		blk := w.blocks[which]
+		// header(80) count(1) version(4) vin-count(1) prevout(36)
+		// scriptSig-len(1) + scriptSig, sequence(4), vout-count(1), amount.
+		script_len := int(blk[80 + 1 + 4 + 1 + 36])
+		amount_at := 80 + 1 + 4 + 1 + 36 + 1 + script_len + 4 + 1
+		blk[amount_at] ~= 0x01
+	}
+
+	// Bulk build.
+	{
+		w: Catchup_World
+		world_init(t, &w, 2)
+		defer world_destroy(&w)
+		h0, _ := world_coinbase(t, &w, {}, script_a, 1)
+		h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+		h2, _ := world_coinbase(t, &w, h1, script_a, 3)
+		_, _ = world_coinbase(t, &w, h2, script_a, 4)
+		corrupt(&w, 1)
+		world_flush(t, &w)
+		berr: hugin.Error
+		{
+			ctx := context
+			ctx.logger = log.nil_logger() // the refusal logs at error level
+			context = ctx
+			berr = hugin.build_index(w.cfg)
+		}
+		testing.expect_value(t, berr, hugin.Error(hugin.Corruption.Bad_Merkle_Root))
+	}
+
+	// Catch-up.
+	{
+		w: Catchup_World
+		world_init(t, &w, 2)
+		defer world_destroy(&w)
+		h0, _ := world_coinbase(t, &w, {}, script_a, 1)
+		h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+		h2, _ := world_coinbase(t, &w, h1, script_a, 3)
+		world_flush(t, &w)
+		testing.expect_value(t, hugin.build_index(w.cfg), nil)
+		testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+		_, _ = world_coinbase(t, &w, h2, script_a, 4)
+		corrupt(&w, 3)
+		world_flush(t, &w)
+		cerr: hugin.Error
+		{
+			ctx := context
+			ctx.logger = log.nil_logger()
+			context = ctx
+			cerr = hugin.catchup_run(w.cfg)
+		}
+		testing.expect_value(t, cerr, hugin.Error(hugin.Corruption.Bad_Merkle_Root))
+		// Nothing from the bad block was kept.
+		expect_balance(t, w.cfg, hugin.scripthash(script_a), i64(3 * 50 * COIN))
+	}
+}
+
+@(private = "file")
+copy_dir_files :: proc(t: ^testing.T, from, to: string) {
+	_ = os.remove_all(to)
+	testing.expect_value(t, os.make_directory_all(to), nil)
+	entries, rerr := os.read_directory_by_path(from, -1, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	defer os.file_info_slice_delete(entries, context.allocator)
+	for e in entries {
+		data, derr := os.read_entire_file(e.fullpath, context.allocator)
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/%s", to, e.name), data), nil)
+		delete(data)
+	}
+}
+
+// An interrupted promotion must be finished, not declared fatal.
+//
+// Promotion commits history, then txloc, then spends. Stop after the first
+// commit (a crash, or any failed write) and the keyspaces disagree about
+// which blocks the main body holds. That used to mean "rebuild the index"
+// forever — while the daemon carried on serving it. The tier still has
+// every row of those blocks, so the next catch-up completes the promotion.
+// Until it does, a reader must refuse rather than answer from a state
+// that is consistent in no keyspace.
+@(private = "file")
+promotion_interrupted_case :: proc(t: ^testing.T, compact: bool) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+	w.cfg.compact = compact
+
+	COIN :: u64(100_000_000)
+	sbufA, sbufB: [22]byte
+	script_a := bb_script(0x7A, sbufA[:])
+	script_b := bb_script(0x7B, sbufB[:])
+	sh_a := hugin.scripthash(script_a)
+	sh_b := hugin.scripthash(script_b)
+
+	h0, cb0_id := world_coinbase(t, &w, {}, script_a, 1)
+	h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+	h2, _ := world_coinbase(t, &w, h1, script_a, 3)
+	// Height 3 carries a spend, so the spends keyspace has rows to lose.
+	cb3, _ := bb_tx(nil, {{50 * COIN, script_a}}, 4)
+	append(&w.tx_raws, cb3)
+	spend, spend_id := bb_tx({{prev = {cb0_id, 0}}}, {{49 * COIN, script_b}})
+	append(&w.tx_raws, spend)
+	blk3, h3 := bb_block(h2, {cb3, spend}, 4)
+	append(&w.blocks, blk3)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil) // tier: 2, 3
+
+	// Before the promoting cycle: the log, and the two keyspaces that
+	// will "not have committed".
+	log_path := fmt.tprintf("%s/recent.log", w.index_dir)
+	pre_log, prerr := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, prerr, nil)
+	defer delete(pre_log)
+	copy_dir_files(t, fmt.tprintf("%s/txloc", w.index_dir), fmt.tprintf("%s/txloc.pre", w.dir))
+	copy_dir_files(t, fmt.tprintf("%s/spends", w.index_dir), fmt.tprintf("%s/spends.pre", w.dir))
+
+	h4, _ := world_coinbase(t, &w, h3, script_a, 5)
+	_, _ = world_coinbase(t, &w, h4, script_a, 6)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil) // promotes 2 and 3
+
+	// Rewind to "history committed, then the process died".
+	post_log, posterr := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, posterr, nil)
+	defer delete(post_log)
+	crashed := make([dynamic]byte)
+	defer delete(crashed)
+	append(&crashed, ..pre_log)
+	append(&crashed, ..post_log)
+	testing.expect_value(t, os.write_entire_file(log_path, crashed[:]), nil)
+	copy_dir_files(t, fmt.tprintf("%s/txloc.pre", w.dir), fmt.tprintf("%s/txloc", w.index_dir))
+	copy_dir_files(t, fmt.tprintf("%s/spends.pre", w.dir), fmt.tprintf("%s/spends", w.index_dir))
+
+	reader_err: hugin.Error
+	{
+		ctx := context
+		ctx.logger = log.nil_logger() // the refusal logs at error level
+		context = ctx
+		idx, oerr := hugin.index_open(w.cfg)
+		reader_err = oerr
+		if oerr == nil {hugin.index_close(idx)}
+	}
+	testing.expect_value(t, reader_err, hugin.Error(hugin.Usage_Error.Not_Synced))
+
+	// The writer finishes the job.
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_a, i64(5 * 50 * COIN)) // six coinbases, one spent
+	expect_balance(t, w.cfg, sh_b, i64(49 * COIN))
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	defer hugin.index_close(idx)
+	// txloc and spends for the healed blocks are really there.
+	_, height, found, terr := hugin.query_tx(idx, spend_id)
+	testing.expect_value(t, terr, nil)
+	testing.expect(t, found, "the healed block's transaction must be locatable")
+	testing.expect_value(t, height, u32(3))
+	sp, sfound, sperr := hugin.query_outpoint(idx, cb0_id, 0)
+	testing.expect_value(t, sperr, nil)
+	testing.expect(t, sfound, "the healed block's spend must be recorded")
+	if sfound {
+		testing.expect(t, sp.spender_txid == spend_id, "wrong spender after healing")
+	}
+	// And the tier no longer overlaps the main body.
+	testing.expect_value(t, len(idx.recent.blocks), 2)
+}
+
+@(test)
+test_interrupted_promotion_is_finished :: proc(t: ^testing.T) {
+	promotion_interrupted_case(t, false)
+}
+
+@(test)
+test_interrupted_promotion_is_finished_compact :: proc(t: ^testing.T) {
+	promotion_interrupted_case(t, true)
+}
+
+// Losing recent.log — all of it, or its tail — must cost nothing but a
+// re-index of those blocks. The checkpoint says they are indexed; only the
+// log held their rows. It used to be taken on trust that "empty tier"
+// meant "main body ends at the checkpoint", so the newest blocks silently
+// vanished from every balance and the next reorg was refused as too deep.
+@(test)
+test_lost_recent_log_is_reindexed :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 3)
+	defer world_destroy(&w)
+
+	COIN :: u64(100_000_000)
+	sbufA: [22]byte
+	script_a := bb_script(0x7C, sbufA[:])
+	sh_a := hugin.scripthash(script_a)
+
+	prev: [32]u8
+	for i in 0 ..< 6 {
+		prev, _ = world_coinbase(t, &w, prev, script_a, u32(i + 1))
+	}
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil) // main body 0..2, tier 3..5
+	expect_balance(t, w.cfg, sh_a, i64(6 * 50 * COIN))
+
+	log_path := fmt.tprintf("%s/recent.log", w.index_dir)
+	whole, rerr := os.read_entire_file(log_path, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	defer delete(whole)
+
+	reader_refuses :: proc(cfg: hugin.Config) -> hugin.Error {
+		ctx := context
+		ctx.logger = log.nil_logger()
+		context = ctx
+		idx, oerr := hugin.index_open(cfg)
+		if oerr == nil {hugin.index_close(idx)}
+		return oerr
+	}
+
+	// 1. The tail is gone: keep only the first record.
+	first_len := 48 + int(u32(whole[44]) | u32(whole[45]) << 8 | u32(whole[46]) << 16 | u32(whole[47]) << 24) + 4
+	testing.expect(t, first_len < len(whole), "fixture: the log should hold several records")
+	testing.expect_value(t, os.write_entire_file(log_path, whole[:first_len]), nil)
+	testing.expect_value(t, reader_refuses(w.cfg), hugin.Error(hugin.Corruption.Truncated))
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_a, i64(6 * 50 * COIN))
+
+	// 2. The whole log is gone.
+	testing.expect_value(t, os.remove(log_path), nil)
+	testing.expect_value(t, reader_refuses(w.cfg), hugin.Error(hugin.Corruption.Truncated))
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_a, i64(6 * 50 * COIN))
+
+	// And the index keeps working: a new block, then a reorg inside the
+	// restored tier, which a wrong main-body tip would refuse as too deep.
+	_, _ = world_coinbase(t, &w, prev, script_a, 20)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	expect_balance(t, w.cfg, sh_a, i64(7 * 50 * COIN))
+}
+
+// A node fetches blocks out of height order while it syncs, so a block
+// above the indexed tip can sit in a blk file far older than the files of
+// the last indexed blocks. The incremental header scan only reads tail
+// files; when a block there names a parent it has not seen, it must go
+// back for it — it used to stop one short of that parent for good.
+@(test)
+test_catchup_finds_parent_outside_scan_window :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 1)
+	defer world_destroy(&w)
+	w.cfg.promote_batch = 4096 // keep the commit count (and the fsyncs) down
+
+	sbufA: [22]byte
+	script_a := bb_script(0x3C, sbufA[:])
+
+	// Long enough that the scan window (horizon + margin) starts well
+	// after blk00000.
+	N :: hugin.CATCHUP_SCAN_MARGIN + 80
+	PER_FILE :: 10
+	prev: [32]u8
+	for i in 0 ..< N + 3 {
+		prev, _ = world_coinbase(t, &w, prev, script_a, u32(i + 1))
+	}
+	// Write order: block N+1 arrived early and landed in blk00000; N and
+	// N+2 arrive later, at the end.
+	order := make([dynamic][]byte) // not temp: the build frees that arena
+	defer delete(order)
+	append(&order, w.blocks[0], w.blocks[N + 1])
+	append(&order, ..w.blocks[1:N])
+	bb_write_blkfiles(t, w.datadir, order[:], PER_FILE)
+
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	tip_of :: proc(t: ^testing.T, cfg: hugin.Config) -> int {
+		idx, oerr := hugin.index_open(cfg)
+		testing.expect_value(t, oerr, nil)
+		if oerr != nil {return -1}
+		defer hugin.index_close(idx)
+		return hugin.index_tip_height(idx)
+	}
+	testing.expect_value(t, tip_of(t, w.cfg), N - 1)
+
+	// N and N+2 arrive. N+2's parent is back in blk00000.
+	append(&order, w.blocks[N], w.blocks[N + 2])
+	bb_write_blkfiles(t, w.datadir, order[:], PER_FILE)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	testing.expect_value(t, tip_of(t, w.cfg), N + 2)
 }

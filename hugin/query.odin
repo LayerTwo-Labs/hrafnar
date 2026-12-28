@@ -8,6 +8,7 @@ package hugin
 import "base:runtime"
 import "core:bytes"
 import "core:fmt"
+import "core:log"
 
 import "core:sync"
 
@@ -75,9 +76,22 @@ txid_cache_put_locked :: proc(idx: ^Index, height, txnum: u32, txid: [32]u8) {
 	idx.txid_cache[u64(height) << 32 | u64(txnum)] = txid
 }
 
-// txid_cacheable: only blocks at or below the reorg horizon are immutable.
+// txid_cacheable: only what a reorg can never replace may be cached, and
+// that is the main body — the blocks below the recent tier — not "horizon
+// blocks below the tip". The two differ whenever promotion lags (it runs
+// in batches): a block can be more than `horizon` deep and still sit in
+// the tier, where catch-up will unwind it for a fork rather than refuse.
+// A txid cached for such a block, and carried into the next generation by
+// index_adopt_txid_cache, would then name a transaction that is no longer
+// at that position.
 txid_cacheable :: proc(idx: ^Index, height: u32) -> bool {
-	return int(height) + int(idx.cfg.horizon) < len(idx.chain)
+	if int(height) + int(idx.cfg.horizon) >= len(idx.chain) {
+		return false
+	}
+	if idx.recent != nil && len(idx.recent.blocks) > 0 && height >= idx.recent.blocks[0].height {
+		return false
+	}
+	return true
 }
 
 // index_adopt_txid_cache moves a previous generation's txid cache into a
@@ -90,9 +104,9 @@ txid_cacheable :: proc(idx: ^Index, height: u32) -> bool {
 // a Core v28+ datadir, de-obfuscating ~2MB for) the block it lives in.
 //
 // Carrying the entries over is safe by an invariant the code already
-// enforces: txid_cacheable only admits heights at least `horizon` blocks
-// below the tip, and a reorg that deep is refused outright with
-// Reorg_Too_Deep. Those (height, txnum) -> txid mappings can never change.
+// enforces: txid_cacheable only admits heights in the main body, and a
+// reorg reaching into it is refused outright with Reorg_Too_Deep. Those
+// (height, txnum) -> txid mappings can never change.
 //
 // Deliberately NOT carried: Index.hash_index. Block hashes above the horizon
 // can be orphaned by an ordinary shallow reorg, so those entries can go
@@ -136,9 +150,14 @@ index_open :: proc(cfg: Config, allocator := context.allocator) -> (idx: ^Index,
 		idx = nil
 	}
 
-	idx.db_history = munin.db_open(fmt.tprintf("%s/history", cfg.index_dir), allocator) or_return
-	idx.db_txloc = munin.db_open(fmt.tprintf("%s/txloc", cfg.index_dir), allocator) or_return
-	idx.db_spends = munin.db_open(fmt.tprintf("%s/spends", cfg.index_dir), allocator) or_return
+	// Everything here opens read-only. An Index is a query handle, and a
+	// query must never change the index: it may be running beside a
+	// daemon (the CLI falls back to a direct open when the socket does
+	// not answer in time), where "cleaning up" would delete run files the
+	// daemon has written and not yet committed.
+	idx.db_history = munin.db_open(fmt.tprintf("%s/history", cfg.index_dir), allocator, true, cfg.cache_bytes) or_return
+	idx.db_txloc = munin.db_open(fmt.tprintf("%s/txloc", cfg.index_dir), allocator, true, cfg.cache_bytes) or_return
+	idx.db_spends = munin.db_open(fmt.tprintf("%s/spends", cfg.index_dir), allocator, true, cfg.cache_bytes) or_return
 	idx.chain = headers_store_read(cfg.index_dir, allocator) or_return
 
 	idx.files = blkfile_enumerate(cfg.datadir, allocator) or_return
@@ -147,8 +166,68 @@ index_open :: proc(cfg: Config, allocator := context.allocator) -> (idx: ^Index,
 	}
 
 	// Attach the recent tier so queries include blocks inside the horizon.
-	idx.recent = recent_open(cfg.index_dir, allocator) or_return
+	idx.recent = recent_open(cfg.index_dir, allocator, true) or_return
+	index_reconcile_tier(idx) or_return
 	return idx, nil
+}
+
+// index_reconcile_tier makes the main body and the tier disjoint and
+// complete for this reader, or refuses.
+//
+// A reader can open the index at any moment in a writer's cycle, or after
+// one that died. Three states matter:
+//  - a promotion committed blocks to the main body that the log still
+//    holds: those blocks would be seen twice (an error from the merge on
+//    an exact index, a silently doubled amount on a compact one), so they
+//    are hidden from this reader's tier;
+//  - a promotion got through only some keyspaces: no consistent view
+//    exists until the writer finishes it — refuse;
+//  - the tier stops short of the checkpoint (or is gone): blocks the
+//    chain says are indexed have no rows — refuse.
+@(private = "file")
+index_reconcile_tier :: proc(idx: ^Index) -> (err: Error) {
+	cp_height, _, cperr := checkpoint_read(idx.cfg.index_dir)
+	if cperr != nil {
+		return nil // no checkpoint: nothing to hold the tier to
+	}
+	if len(idx.recent.blocks) == 0 {
+		if int(cp_height) >= len(idx.chain) {
+			return nil
+		}
+		found := block_in_main_body(&idx.chain[cp_height], idx.files, idx.file_index, idx.db_txloc, idx.compact) or_return
+		if !found {
+			log.errorf(
+				"hugin: index at %s has no rows for its newest blocks (recent.log is missing or damaged); run `hrafnar catchup` to restore them",
+				idx.cfg.index_dir,
+			)
+			return Corruption.Truncated
+		}
+		return nil
+	}
+
+	st := promotion_state(idx.recent, idx.db_history, idx.db_txloc, idx.db_spends, idx.compact) or_return
+	if !promotion_consistent(st) {
+		log.errorf(
+			"hugin: index at %s is in the middle of a promotion (or one was interrupted); retry, or run `hrafnar catchup` to finish it",
+			idx.cfg.index_dir,
+		)
+		return Usage_Error.Not_Synced
+	}
+	if target := promotion_target(st); target >= 0 {
+		recent_close(idx.recent)
+		idx.recent = nil
+		idx.recent = recent_open(idx.cfg.index_dir, idx.allocator, true, target) or_return
+	}
+	if n := len(idx.recent.blocks); n > 0 && idx.recent.blocks[n - 1].height < cp_height {
+		log.errorf(
+			"hugin: index at %s: the recent tier ends at height %d but the checkpoint is at %d; run `hrafnar catchup` to restore the missing blocks",
+			idx.cfg.index_dir,
+			idx.recent.blocks[n - 1].height,
+			cp_height,
+		)
+		return Corruption.Truncated
+	}
+	return nil
 }
 
 index_close :: proc(idx: ^Index) {
@@ -223,7 +302,9 @@ index_map_file :: proc(idx: ^Index, f: ^Blk_File) -> Error {
 history_iter_make :: proc(idx: ^Index, sh: [32]u8, cur: ^Recent_Cursor) -> ^munin.Iter {
 	sh := sh
 	bucket, _ := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits)
-	it := munin.iter_make_bucket(idx.db_history, bucket, idx.allocator)
+	// Every caller reads this scripthash's rows and nothing else, so runs
+	// whose filter rules the scripthash out are skipped.
+	it := munin.iter_make_bucket(idx.db_history, bucket, idx.allocator, sh[:])
 	if idx.recent != nil {
 		cur.rt = idx.recent
 		munin.iter_add_source(it, recent_history_source(cur))
@@ -279,7 +360,11 @@ History_Entry :: struct {
 }
 
 // query_history returns the address's rows in chronological order,
-// starting at from_height, at most limit entries (negative = all).
+// starting at from_height. limit (negative = all) is where it stops taking
+// new heights: the height it is reached in is always returned whole. The
+// only cursor a caller has is a height, so a page cut inside one could not
+// be continued — asking again from that height repeats rows, from the next
+// one drops the rest of it.
 query_history :: proc(
 	idx: ^Index,
 	sh: [32]u8,
@@ -316,10 +401,10 @@ query_history :: proc(
 		if !bytes.has_prefix(key, sh[:]) {
 			break
 		}
-		if limit >= 0 && len(out) >= limit {
+		row := history_key_decode(key)
+		if limit >= 0 && len(out) >= limit && (len(out) == 0 || out[len(out) - 1].height != row.height) {
 			break
 		}
-		row := history_key_decode(key)
 		append(
 			&out,
 			History_Entry {
@@ -349,16 +434,48 @@ query_history_resolved :: proc(
 	from_height: u32 = 0,
 	limit: int = -1,
 	allocator := context.allocator,
+	// Only the rows that fund the address. The unspent-output listing
+	// throws the spending rows away, and resolving a txid costs a block
+	// read wherever the cache misses.
+	funding_only := false,
 ) -> (
 	out: []Resolved_History_Entry,
 	err: Error,
 ) {
 	if idx.compact {
-		return c_history_resolved(idx, sh, from_height, limit, allocator)
+		// Nothing to save here: a compact row has to be checked against
+		// its block whichever direction it claims.
+		all := c_history_resolved(idx, sh, from_height, limit, allocator) or_return
+		if funding_only {
+			n := 0
+			for &r in all {
+				if r.entry.direction == DIRECTION_FUNDING {
+					all[n] = r
+					n += 1
+				}
+			}
+			all = all[:n]
+		}
+		return all, nil
 	}
 	entries := query_history(idx, sh, from_height, limit, context.temp_allocator) or_return
+	if funding_only {
+		n := 0
+		for &e in entries {
+			if e.direction == DIRECTION_FUNDING {
+				entries[n] = e
+				n += 1
+			}
+		}
+		entries = entries[:n]
+	}
 	out = make([]Resolved_History_Entry, len(entries), allocator)
-	defer if err != nil {delete(out, allocator)}
+	// Never hand back a slice that has just been freed: callers that log
+	// len(out) or iterate before checking err would read freed memory.
+	defer if err != nil {
+		delete(out, allocator)
+		out = nil
+	}
 
 	// One scratch buffer for the whole scan. On XOR-obfuscated datadirs
 	// (Core v28+) every block read COPIES the block here — allocating per
@@ -463,7 +580,7 @@ query_utxos :: proc(
 	utxos: []Utxo,
 	err: Error,
 ) {
-	resolved := query_history_resolved(idx, sh, 0, -1, context.temp_allocator) or_return
+	resolved := query_history_resolved(idx, sh, 0, -1, context.temp_allocator, funding_only = true) or_return
 
 	out := make([dynamic]Utxo, allocator)
 	defer if err != nil {delete(out)}

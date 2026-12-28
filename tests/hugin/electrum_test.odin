@@ -320,3 +320,131 @@ test_electrum_history_guard :: proc(t: ^testing.T) {
 	resp = hugin.electrum_handle(&ctx, fmt.tprintf(`{{"id":3,"method":"blockchain.scripthash.get_balance","params":["%s"]}}`, sh_hex), context.temp_allocator)
 	testing.expect(t, strings.contains(resp, `"confirmed"`), "balance must not be capped")
 }
+
+// A request line of nothing but '[' used to overflow the worker's stack
+// inside the JSON parser and kill the daemon: the parser recurses per
+// nesting level and has no limit of its own. It must come back as an
+// ordinary parse error.
+@(test)
+test_electrum_rejects_deep_json_nesting :: proc(t: ^testing.T) {
+	deep := make([]byte, 200_000)
+	defer delete(deep)
+	for &c in deep {c = '['}
+	ctx: hugin.Electrum_Ctx
+	resp := hugin.electrum_handle(&ctx, string(deep), context.temp_allocator)
+	testing.expectf(t, strings.contains(resp, "-32700"), "want a parse error, got %q", resp)
+
+	// Mixed objects and arrays count the same.
+	mixed := strings.repeat(`{"a":[`, 40, context.temp_allocator)
+	resp = hugin.electrum_handle(&ctx, mixed, context.temp_allocator)
+	testing.expectf(t, strings.contains(resp, "-32700"), "want a parse error, got %q", resp)
+
+	// Brackets inside strings are data, not structure.
+	testing.expect(t, hugin.json_nesting_ok(`{"id":1,"method":"[[[[[[[[","params":["{{{{\\\"[[[["]}`, 3))
+	testing.expect(t, hugin.json_nesting_ok(`[[[1]]]`, 3))
+	testing.expect(t, !hugin.json_nesting_ok(`[[[[1]]]]`, 3))
+}
+
+// A subscribe is computed on a worker and registered later on the loop
+// thread. A block announced in between went out before the subscription
+// existed; the client must still learn of it, or it keeps the old status
+// until the address changes again.
+@(test)
+test_electrum_subscribe_racing_a_new_block :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+
+	sbufA: [22]byte
+	script_a := bb_script(0x9F, sbufA[:])
+	sh_a := hugin.scripthash(script_a)
+
+	h0, _ := world_coinbase(t, &w, {}, script_a, 1)
+	h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+
+	ctx := hugin.Electrum_Ctx {
+		idx     = idx,
+		banner  = "b",
+		version = "hrafnar racetest",
+	}
+	srv: hugin.Electrum_Server
+	hugin.electrum_server_init(&srv, &ctx)
+	defer hugin.electrum_server_destroy(&srv)
+	conn := hugin.electrum_conn_new(&srv)
+	// Only the change counter of the pool is used here; no threads.
+	pool: hugin.E_Pool
+	srv.pool = &pool
+	defer srv.pool = nil
+
+	hexbuf: [64]byte
+	sh_hex := strings.clone(hugin.txid_to_hex(sh_a, hexbuf[:]))
+	defer delete(sh_hex)
+
+	// The worker's half: status computed against the old tip.
+	acts := make([dynamic]hugin.E_Sub_Action, context.temp_allocator)
+	resp := hugin.electrum_handle(&ctx, fmt.tprintf(`{{"id":1,"method":"blockchain.scripthash.subscribe","params":["%s"]}}`, sh_hex), context.temp_allocator, &acts)
+	testing.expect(t, strings.contains(resp, `"result":"`), "subscribe must return a status")
+
+	// Meanwhile: a block paying the script is indexed, published, announced.
+	_, _ = world_coinbase(t, &w, h1, script_a, 3)
+	world_flush(t, &w)
+	rep: hugin.Catchup_Report
+	rep.touched = make(map[[32]u8]struct {}, context.temp_allocator)
+	testing.expect_value(t, hugin.catchup_run(w.cfg, &rep), nil)
+	hugin.index_close(idx)
+	idx2, oerr2 := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr2, nil)
+	if oerr2 != nil {return}
+	defer hugin.index_close(idx2)
+	ctx.idx = idx2
+	hugin.electrum_notify(&srv, &rep.touched, rep.reorg)
+	testing.expect_value(t, len(conn.outq), 0) // nobody subscribed yet
+
+	// The loop's half: registering must notice and push the new status.
+	hugin.electrum_apply_actions(&srv, conn, acts[:])
+	pushed := string(conn.outq[:])
+	testing.expectf(
+		t,
+		strings.contains(pushed, `"method":"blockchain.scripthash.subscribe"`) && strings.contains(pushed, sh_hex),
+		"a subscribe that raced a block must be followed by the new status, got %q",
+		pushed,
+	)
+
+	// With nothing announced in between, registering pushes nothing.
+	clear(&conn.outq)
+	acts2 := make([dynamic]hugin.E_Sub_Action, context.temp_allocator)
+	ctx.epoch = pool.epoch
+	_ = hugin.electrum_handle(&ctx, fmt.tprintf(`{{"id":2,"method":"blockchain.scripthash.subscribe","params":["%s"]}}`, sh_hex), context.temp_allocator, &acts2)
+	hugin.electrum_apply_actions(&srv, conn, acts2[:])
+	testing.expect_value(t, len(conn.outq), 0)
+}
+
+// Request ids come back exactly as sent. They were parsed as doubles and
+// printed as integers: anything above 2^53 came back as a neighbouring
+// number and a fractional id lost its fraction, so a client matching
+// responses by id never found its answer.
+@(test)
+test_electrum_request_id_is_echoed_exactly :: proc(t: ^testing.T) {
+	ctx := hugin.Electrum_Ctx {
+		banner  = "b",
+		version = "hrafnar idtest",
+	}
+	ask :: proc(ctx: ^hugin.Electrum_Ctx, id: string) -> string {
+		return hugin.electrum_handle(ctx, fmt.tprintf(`{{"id":%s,"method":"server.banner"}}`, id), context.temp_allocator)
+	}
+	for id in ([]string{"1", "0", "-7", "9007199254740993", "9223372036854775807", `"abc"`, "null", "1.5"}) {
+		resp := ask(&ctx, id)
+		testing.expectf(t, strings.contains(resp, fmt.tprintf(`"id":%s}}`, id)), "id %s came back as %q", id, resp)
+	}
+
+	// Numeric parameters still work in either spelling, and are still bounded.
+	resp := hugin.electrum_handle(&ctx, `{"id":1,"method":"server.banner","params":[]}`, context.temp_allocator)
+	testing.expect(t, strings.contains(resp, `"result":"b"`), "banner must still answer")
+}

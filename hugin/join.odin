@@ -67,9 +67,38 @@ join_bucket :: proc(
 	radix_sort_rows(s_data, JOINS_ROW_SIZE, JOIN_KEY_LEN, scratch_s)
 
 	// --- history funding rows, one per funding-side row -------------------
+	//
+	// An outpoint created twice is a duplicated transaction — the BIP-30
+	// case: before that rule a coinbase could repeat an earlier one's
+	// txid, and the new outputs OVERWROTE the old, which became
+	// unspendable (two such pairs exist on Bitcoin's chain and every chain
+	// forked from it). Only the later one is money. Emitting a funding row
+	// for both credited the address twice, permanently. The rows are
+	// sorted, so the copies are adjacent; the highest height wins.
 	row: [HISTORY_ROW_SIZE]byte
-	for fi in 0 ..< nf {
+	for fi := 0; fi < nf; fi += 1 {
 		frow := f_data[fi * JOINF_ROW_SIZE:]
+		if fi + 1 < nf && outpoint_compare(frow[:JOIN_KEY_LEN], f_data[(fi + 1) * JOINF_ROW_SIZE:][:JOIN_KEY_LEN]) == 0 {
+			best := fi
+			last := fi
+			for last + 1 < nf &&
+			    outpoint_compare(frow[:JOIN_KEY_LEN], f_data[(last + 1) * JOINF_ROW_SIZE:][:JOIN_KEY_LEN]) == 0 {
+				last += 1
+				if get_u32be(f_data[last * JOINF_ROW_SIZE:][76:80]) > get_u32be(f_data[best * JOINF_ROW_SIZE:][76:80]) {
+					best = last
+				}
+			}
+			log.warnf(
+				"hugin: output %02x%02x%02x%02x...:%d was created %d times (duplicate transaction, BIP-30); " +
+				"only the one at height %d counts, the earlier outputs were overwritten",
+				frow[31], frow[30], frow[29], frow[28],
+				get_u32be(frow[32:36]),
+				last - fi + 1,
+				get_u32be(f_data[best * JOINF_ROW_SIZE:][76:80]),
+			)
+			frow = f_data[best * JOINF_ROW_SIZE:]
+			fi = last
+		}
 		sh: [32]u8
 		copy(sh[:], frow[36:68])
 		history_row_encode(
@@ -124,7 +153,8 @@ join_bucket :: proc(
 		// BIP-30 note: duplicate funding rows for one outpoint (the twin
 		// coinbases) differ only in height/txnum; scripthash and amount —
 		// the fields the spend row takes — are identical, so matching the
-		// first is correct.
+		// first is correct. (Only the later twin got a funding row above,
+		// so one spend leaves the balance at zero, as it should.)
 
 		sh: [32]u8
 		copy(sh[:], frow[36:68])
@@ -150,7 +180,10 @@ join_bucket :: proc(
 			ing := munin.ingest_begin(db_spends, u32(bucket)) or_return
 			for si in 0 ..< ns {
 				srow := s_data[si * JOINS_ROW_SIZE:(si + 1) * JOINS_ROW_SIZE]
-				munin.ingest_add(ing, srow[:JOIN_KEY_LEN], srow[JOIN_KEY_LEN:]) or_return
+				if aerr := munin.ingest_add(ing, srow[:JOIN_KEY_LEN], srow[JOIN_KEY_LEN:]); aerr != nil {
+					munin.ingest_abort(ing)
+					return funding_rows, spend_rows, aerr
+				}
 			}
 			_, ferr := munin.ingest_finish(ing)
 			if ferr != nil {

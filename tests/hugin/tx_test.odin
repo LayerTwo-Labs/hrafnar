@@ -309,3 +309,47 @@ test_script_classification :: proc(t: ^testing.T) {
 	empty: []byte
 	testing.expect_value(t, hugin.scripthash(empty), hugin.sha256(empty))
 }
+
+// The streaming merkle fold must agree with the textbook level-by-level
+// construction (duplicate the last node of an odd level) for every shape.
+@(test)
+test_merkle_acc_matches_level_fold :: proc(t: ^testing.T) {
+	for n in 1 ..= 40 {
+		ids := make([dynamic][32]u8)
+		defer delete(ids)
+		acc: hugin.Merkle_Acc
+		for i in 0 ..< n {
+			seed := [2]byte{byte(i), byte(n)}
+			id := hugin.sha256d(seed[:])
+			append(&ids, id)
+			hugin.merkle_acc_push(&acc, id)
+		}
+		for len(ids) > 1 {
+			m := 0
+			for i := 0; i < len(ids); i += 2 {
+				a := ids[i]
+				b := ids[min(i + 1, len(ids) - 1)]
+				ids[m] = hugin.sha256d_parts({a[:], b[:]})
+				m += 1
+			}
+			resize(&ids, m)
+		}
+		testing.expectf(t, hugin.merkle_acc_root(&acc) == ids[0], "merkle root mismatch for %d leaves", n)
+	}
+}
+
+// A block's transaction count is input, not truth: zero and absurd counts
+// must be refused instead of walking as an empty block.
+@(test)
+test_tx_iter_rejects_impossible_counts :: proc(t: ^testing.T) {
+	blk := make([]byte, 200)
+	defer delete(blk)
+	it: hugin.Tx_Iter
+	blk[80] = 0
+	testing.expect_value(t, hugin.tx_iter_init(&it, blk), hugin.Error(hugin.Corruption.Bad_Transaction))
+	blk[80] = 0xFF
+	for i in 81 ..< 89 {blk[i] = 0xFF}
+	testing.expect_value(t, hugin.tx_iter_init(&it, blk), hugin.Error(hugin.Corruption.Bad_Transaction))
+	blk[80] = 50 // 50 transactions cannot fit in 120 bytes
+	testing.expect_value(t, hugin.tx_iter_init(&it, blk), hugin.Error(hugin.Corruption.Bad_Transaction))
+}

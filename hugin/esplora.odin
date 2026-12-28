@@ -12,6 +12,7 @@ import "core:fmt"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 import "core:encoding/json"
 
@@ -23,6 +24,8 @@ json_String :: json.String
 
 ESPLORA_PAGE_TXS :: 25 // /txs pagination, matching Blockstream
 ESPLORA_PAGE_BLOCKS :: 10 // /blocks summaries per page
+ESPLORA_FEE_CACHE_SECONDS :: 30
+ESPLORA_PAGE_MEMPOOL_TXS :: 50 // unconfirmed transactions in an address listing, as Esplora
 
 // esplora_handle routes one request. Runs on a query worker; everything
 // it reads is the request-scope snapshot (idx acquired, mempool
@@ -333,7 +336,10 @@ ea_status_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, height: u32, con
 // ea_tx_json emits the full decoded transaction, prevouts resolved.
 @(private = "file")
 ea_tx_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, raw: []byte, txid: [32]u8, height: u32, confirmed: bool) {
-	tx, consumed := tx_parse(raw, false)
+	// coinbase_position = true: tx_parse only recognises a coinbase when
+	// told one may be here, and this path has no block position to go by.
+	// The test itself (one input, null prevout) cannot match anything else.
+	tx, consumed := tx_parse(raw, true)
 	if consumed == 0 {
 		strings.write_string(b, "{}")
 		return
@@ -839,6 +845,10 @@ ea_addr_txs :: proc(
 		seen := make(map[[32]u8]struct {}, context.temp_allocator)
 		for e in mempool_entries(ctx.mp, sh) {
 			if e.txid in seen {continue}
+			// The Esplora API returns at most 50 unconfirmed transactions
+			// here. Uncapped, an address with thousands of them made one
+			// request render every one, each with its inputs looked up.
+			if len(seen) >= ESPLORA_PAGE_MEMPOOL_TXS {break}
 			seen[e.txid] = {}
 			if mtx, mok := ctx.mp.txs[e.txid]; mok {
 				if !first {strings.write_byte(&b, ',')}
@@ -855,7 +865,7 @@ ea_addr_txs :: proc(
 		// page cost what the deepest one costs: thousands of block reads to
 		// return 25 entries. Rows are ~53 bytes in sorted blocks; walking
 		// them is nothing by comparison.
-		entries, herr := query_history(ctx.idx, sh, 0, -1, context.temp_allocator)
+		entries, herr := ea_history_rows(ctx.idx, sh)
 		if herr != nil {
 			return ea_text(500, fmt.tprintf("%v", herr), allocator)
 		}
@@ -938,6 +948,24 @@ ea_addr_txs :: proc(
 	return ea_json(&b, allocator)
 }
 
+// ea_history_rows returns an address's history rows for paging. An exact
+// index reads them straight from its rows; a compact index has no exact
+// rows to iterate (query_history refuses it), so they come from the
+// resolved walk instead. This endpoint returned 500 on every compact index
+// until it did — and it is the one wallets page through to sync.
+@(private = "file")
+ea_history_rows :: proc(idx: ^Index, sh: [32]u8) -> (entries: []History_Entry, err: Error) {
+	if !idx.compact {
+		return query_history(idx, sh, 0, -1, context.temp_allocator)
+	}
+	resolved := query_history_resolved(idx, sh, 0, -1, context.temp_allocator) or_return
+	out := make([]History_Entry, len(resolved), context.temp_allocator)
+	for &r, i in resolved {
+		out[i] = r.entry
+	}
+	return out, nil
+}
+
 // ea_guard mirrors the Electrum history guard: on compact indexes (where
 // history enumeration reads the chain) refuse oversized addresses; exact
 // indexes enumerate from rows and stay uncapped.
@@ -1009,15 +1037,35 @@ ea_mempool_txids :: proc(ctx: ^Electrum_Ctx, allocator: runtime_Allocator) -> (i
 @(private = "file")
 ea_fee_estimates :: proc(ctx: ^Electrum_Ctx, allocator: runtime_Allocator) -> (int, string, string) {
 	b := strings.builder_make(context.temp_allocator)
+	if ctx.rc == nil {
+		strings.write_string(&b, "{}")
+		return ea_json(&b, allocator)
+	}
+	// Served from a short-lived cache: uncached, every request cost eleven
+	// calls to the node, so a handful of clients polling this endpoint
+	// kept the query workers and the node's RPC busy for nothing.
+	//
+	// The mempool lock is dropped for the whole of it and BEFORE fee_mu is
+	// taken: a worker that waited for fee_mu while holding the mempool
+	// lock, behind one that holds fee_mu and waits to get the mempool lock
+	// back, with a writer queued between them, would be a deadlock.
+	e_mp_suspend(ctx)
+	defer e_mp_resume(ctx)
+	sync.mutex_lock(&ctx.rc.fee_mu)
+	defer sync.mutex_unlock(&ctx.rc.fee_mu)
+	if ctx.rc.fee_cache != "" && time.duration_seconds(time.since(ctx.rc.fee_at)) < ESPLORA_FEE_CACHE_SECONDS {
+		strings.write_string(&b, ctx.rc.fee_cache)
+		return ea_json(&b, allocator)
+	}
 	strings.write_byte(&b, '{')
-	if ctx.rc != nil {
+	answered := 0
+	{
 		TARGETS := [?]int{1, 2, 3, 4, 5, 6, 10, 20, 144, 504, 1008}
 		first := true
 		for tgt in TARGETS {
-			e_mp_suspend(ctx)
 			envelope, rerr := rpc_call(ctx.rc, "estimatesmartfee", fmt.tprintf("[%d]", tgt), context.temp_allocator)
-			e_mp_resume(ctx)
 			if rerr != nil {continue}
+			answered += 1
 			env, eok := envelope.(json_Object)
 			if !eok {continue}
 			res, ook := env["result"].(json_Object)
@@ -1031,6 +1079,13 @@ ea_fee_estimates :: proc(ctx: ^Electrum_Ctx, allocator: runtime_Allocator) -> (i
 		}
 	}
 	strings.write_byte(&b, '}')
+	// Only an answer the node actually gave is worth keeping: caching the
+	// empty result of an unreachable node would hide its return.
+	if answered > 0 {
+		delete(ctx.rc.fee_cache, ctx.rc.allocator)
+		ctx.rc.fee_cache = strings.clone(strings.to_string(b), ctx.rc.allocator)
+		ctx.rc.fee_at = time.now()
+	}
 	return ea_json(&b, allocator)
 }
 

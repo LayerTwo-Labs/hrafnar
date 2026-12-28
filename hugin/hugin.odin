@@ -20,6 +20,7 @@ Corruption :: enum {
 	Bad_Header,
 	Bad_Transaction,
 	Bad_Record,
+	Bad_Merkle_Root, // a block's transactions do not hash to its header's merkle root
 	Unknown_Outpoint, // spend referencing an output that does not exist
 }
 
@@ -31,6 +32,7 @@ Usage_Error :: enum {
 	Not_Synced,
 	Reorg_Too_Deep, // fork below the horizon: refuse to serve, demand rebuild
 	Rpc_Unavailable, // bitcoind's JSON-RPC did not answer (down, busy, or auth failed)
+	Index_Locked, // another process holds the index's writer lock
 	Cancelled, // stop signal received mid-operation; every store is crash-safe
 }
 
@@ -169,11 +171,17 @@ Config :: struct {
 	electrum:        bool, // serve the Electrum protocol
 	electrum_bind:   string, // default 127.0.0.1:50001
 	electrum_banner: string, // server.banner text, default "hrafnar <version>"
-	electrum_max_history: int, // refuse scripthash queries above this many history rows; default 5000
+	electrum_max_history: int, // refuse scripthash queries above this many history rows; 0 = default 5000, negative = no limit
 	compact: bool, // compact index: 8-byte prefix keys, query-time verification (~3x smaller)
 	esplora:      bool, // serve the esplora-compatible HTTP API
 	esplora_bind: string, // default 127.0.0.1:3000
+	debug_fault_injection: bool, // tests only: honour the deliberate worker-fault request
 	query_workers: int, // threads executing queries; default half the cores (min 4)
+	// Block cache per database handle, in bytes; 0 = Munin's default
+	// (256 MiB). There are three databases, and the daemon holds two sets
+	// of handles (serving, and catch-up while a cycle runs) — briefly
+	// three, while a new generation replaces the one being served.
+	cache_bytes:   int,
 }
 
 config_fill_defaults :: proc(cfg: Config) -> (out: Config) {
@@ -209,9 +217,31 @@ CHAIN_FILE_NAME :: "CHAIN"
 chain_id_write :: proc(index_dir: string, magic: [4]u8) -> (err: Error) {
 	path := fmt.tprintf("%s/%s", index_dir, CHAIN_FILE_NAME)
 	content := fmt.tprintf("%02x%02x%02x%02x\n", magic[0], magic[1], magic[2], magic[3])
-	if werr := os.write_entire_file(path, transmute([]byte)content); werr != nil {
+	return small_file_write_durable(index_dir, path, transmute([]byte)content)
+}
+
+// small_file_write_durable: write-tmp, fsync, rename, fsync the directory.
+// FORMAT and CHAIN decide how every row in the index is read; written
+// plainly, a power cut could leave one empty or missing beside a complete
+// index, which then opens as the wrong format or with no chain check.
+small_file_write_durable :: proc(dir: string, path: string, content: []byte) -> (err: Error) {
+	tmp := fmt.tprintf("%s.tmp", path)
+	f := os.open(tmp, {.Write, .Create, .Trunc}, os.Permissions_Read_All + {.Write_User}) or_return
+	werr := write_full(f, content)
+	if werr == nil {
+		if serr := munin.file_sync_full(f); serr != nil {
+			werr = serr
+		}
+	}
+	cerr := os.close(f)
+	if werr != nil {
 		return werr
 	}
+	if cerr != nil {
+		return cerr
+	}
+	os.rename(tmp, path) or_return
+	dir_sync(dir) or_return
 	return nil
 }
 
@@ -245,10 +275,7 @@ chain_id_check :: proc(cfg: Config) -> (err: Error) {
 format_write :: proc(index_dir: string, compact: bool) -> (err: Error) {
 	path := fmt.tprintf("%s/%s", index_dir, FORMAT_FILE_NAME)
 	content := "compact\n" if compact else "exact\n"
-	if werr := os.write_entire_file(path, transmute([]byte)content); werr != nil {
-		return werr
-	}
-	return nil
+	return small_file_write_durable(index_dir, path, transmute([]byte)content)
 }
 
 format_read :: proc(index_dir: string) -> (compact: bool) {

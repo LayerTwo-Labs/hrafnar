@@ -63,7 +63,7 @@ Options :: struct {
 	poll:        uint `usage:"daemon: catch-up interval in seconds (default 30)"`,
 	foreground:  bool `usage:"daemon: stay attached to the terminal (default: detach into the background)"`,
 	from:        uint `usage:"history: start height"`,
-	limit:       int `usage:"history: max entries (default: all)"`,
+	limit:       int `usage:"history: stop after this many entries, finishing the block it is reached in (default: all)"`,
 	raw:         bool `usage:"tx: print raw hex"`,
 	json:        bool `usage:"queries: machine-readable JSON output"`,
 	verbose:     bool `usage:"debug logging"`,
@@ -115,6 +115,7 @@ main :: proc() {
 	file_esplora := -1
 	file_esplora_bind: string
 	file_query_workers := -1
+	file_cache_mb := -1
 	if config_found {
 		fc, cerr := hugin.config_file_load(config_path)
 		if cerr != nil {
@@ -130,7 +131,7 @@ main :: proc() {
 		if fc.bucket_bits >= 0 {opt.bucket_bits = uint(fc.bucket_bits)}
 		if fc.horizon >= 0 {opt.horizon = uint(fc.horizon)}
 		if fc.promote_batch >= 0 {opt.promote_batch = uint(fc.promote_batch)}
-		if fc.magic != "" && opt.magic == "" {opt.magic = fc.magic}
+		if fc.magic != "" && opt.magic == "" {opt.magic = strings.clone(fc.magic)}
 		if fc.memory_budget >= 0 {opt.memory_budget = uint(fc.memory_budget)}
 		if fc.rpc_url != "" {file_rpc_url = strings.clone(fc.rpc_url)}
 		if fc.rpc_cookie != "" {file_rpc_cookie = strings.clone(fc.rpc_cookie)}
@@ -145,6 +146,7 @@ main :: proc() {
 		file_esplora = fc.esplora
 		if fc.esplora_bind != "" {file_esplora_bind = strings.clone(fc.esplora_bind)}
 		file_query_workers = fc.query_workers
+		file_cache_mb = fc.cache_mb
 	}
 
 	if ferr := flags.parse(&opt, os.args[2:], .Unix); ferr != nil {
@@ -203,12 +205,19 @@ main :: proc() {
 	cfg.electrum = file_electrum != 0
 	cfg.electrum_bind = file_electrum_bind
 	cfg.electrum_banner = file_electrum_banner
-	if file_electrum_max_history >= 0 {
+	if file_electrum_max_history > 0 {
 		cfg.electrum_max_history = file_electrum_max_history
+	} else if file_electrum_max_history == 0 {
+		// An explicit 0 means "no limit". Passed through as 0 it read as
+		// "unset" and silently became the 5000 default.
+		cfg.electrum_max_history = -1
 	}
 	cfg.compact = file_compact == 1
 	cfg.esplora = file_esplora == 1
 	cfg.esplora_bind = file_esplora_bind
+	if file_cache_mb > 0 {
+		cfg.cache_bytes = min(file_cache_mb, 1 << 20) << 20
+	}
 	if file_query_workers > 0 {
 		cfg.query_workers = file_query_workers
 	}
@@ -309,10 +318,14 @@ main :: proc() {
 run :: proc(command: string, opt: ^Options, cfg: hugin.Config) -> hugin.Error {
 	switch command {
 	case "index":
+		lock := hugin.index_lock_acquire(cfg.index_dir) or_return
+		defer hugin.index_lock_release(&lock)
 		hugin.build_index(cfg, opt.max_height) or_return
 		// Fill the recent tier with the top-of-chain blocks.
 		return hugin.catchup_run(cfg)
 	case "catchup":
+		lock := hugin.index_lock_acquire(cfg.index_dir) or_return
+		defer hugin.index_lock_release(&lock)
 		return hugin.catchup_run(cfg)
 	case "daemon":
 		return hugin.daemon_run(cfg, int(opt.poll), fmt.tprintf("hrafnar %s", VERSION))

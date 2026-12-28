@@ -59,7 +59,7 @@ headers_store_write :: proc(dir: string, chain: []Stored_Header) -> (err: Error)
 		}
 	}
 	if ok {
-		if serr := os.sync(f); serr != nil {
+		if serr := munin.file_sync_full(f); serr != nil {
 			oserr = serr
 			ok = false
 		}
@@ -125,7 +125,7 @@ checkpoint_write :: proc(dir: string, height: u32, hash: [32]u8) -> (err: Error)
 	f := os.open(tmp_path, {.Write, .Create, .Trunc}, os.Permissions_Read_All + {.Write_User}) or_return
 	werr := write_full(f, buf[:])
 	if werr == nil {
-		if serr := os.sync(f); serr != nil {
+		if serr := munin.file_sync_full(f); serr != nil {
 			werr = serr
 		}
 	}
@@ -195,7 +195,7 @@ ensure_dir :: proc(dir: string) -> Error {
 @(private)
 dir_sync :: proc(dir: string) -> (err: Error) {
 	f := os.open(dir, {.Read}) or_return
-	serr := os.sync(f)
+	serr := munin.file_sync_full(f)
 	cerr := os.close(f)
 	if serr != nil {
 		return serr

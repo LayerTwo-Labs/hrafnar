@@ -97,6 +97,25 @@ test_address_bech32_known :: proc(t: ^testing.T) {
 	testing.expect_value(t, merr, hugin.Error(hugin.Usage_Error.Bad_Address))
 }
 
+// BIP-141 allows witness programs up to 40 bytes. A valid v1 address with a
+// 40-byte program decoded into a 34-byte script buffer and indexed past its
+// end: a crash for `hrafnar balance`, a 500 over Esplora.
+@(test)
+test_address_long_witness_program :: proc(t: ^testing.T) {
+	// BIP-350 test vector: v1, 40-byte program.
+	addr := "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y"
+	sh, err := hugin.address_to_scripthash(addr, .Mainnet)
+	testing.expect_value(t, err, nil)
+
+	script: [42]byte
+	script[0] = 0x51
+	script[1] = 40
+	prog := [20]byte{0x75, 0x1e, 0x76, 0xe8, 0x19, 0x91, 0x96, 0xd4, 0x54, 0x94, 0x1c, 0x45, 0xd1, 0xb3, 0xa3, 0x23, 0xf1, 0x43, 0x3b, 0xd6}
+	copy(script[2:22], prog[:])
+	copy(script[22:42], prog[:])
+	testing.expect(t, sh == hugin.scripthash(script[:]), "long witness program decoded to the wrong script")
+}
+
 @(test)
 test_address_base58_round_trip :: proc(t: ^testing.T) {
 	// P2PKH and P2SH payloads through the local encoder and library decoder.
@@ -255,7 +274,25 @@ test_query_layer :: proc(t: ^testing.T) {
 	hist3, herr3 := hugin.query_history(idx, sh_b, 0, 1)
 	testing.expect_value(t, herr3, nil)
 	defer delete(hist3)
-	testing.expect_value(t, len(hist3), 1)
+	// B has two rows in one block. A page never ends inside a height: the
+	// caller's only cursor is a height, so a page cut there could not be
+	// continued without repeating a row or losing one.
+	testing.expect_value(t, len(hist3), 2)
+	if len(hist3) == 2 {
+		testing.expect_value(t, hist3[0].height, hist3[1].height)
+		// Continuing from the next height neither repeats nor skips.
+		all_b, aerr := hugin.query_history(idx, sh_b)
+		testing.expect_value(t, aerr, nil)
+		defer delete(all_b)
+		rest, rerr := hugin.query_history(idx, sh_b, hist3[1].height + 1)
+		testing.expect_value(t, rerr, nil)
+		defer delete(rest)
+		testing.expect_value(t, len(hist3) + len(rest), len(all_b))
+	}
+	none, nerr := hugin.query_history(idx, sh_b, 0, 0)
+	testing.expect_value(t, nerr, nil)
+	defer delete(none)
+	testing.expect_value(t, len(none), 0)
 
 	// Tx retrieval: bytes straight from the mmap must hash to the txid.
 	raw, height, found, terr := hugin.query_tx(idx, tx1_id)
@@ -509,6 +546,12 @@ test_history_resolve_scratch_reuse :: proc(t: ^testing.T) {
 	testing.expect_value(t, herr, nil)
 	testing.expect_value(t, len(res), N)
 	delete(res)
+	// The tracker stood in for a temp allocator, which is never freed
+	// piecemeal; release what it still holds so the runner's own leak
+	// check stays meaningful for this test.
+	defer for _, entry in track.allocation_map {
+		mem.free(entry.memory, track.backing)
+	}
 
 	// One shared buffer: peak scratch stays near a single block, not N.
 	peak := int(track.peak_memory_allocated)
@@ -519,4 +562,46 @@ test_history_resolve_scratch_reuse :: proc(t: ^testing.T) {
 		peak,
 		N,
 	)
+}
+
+// The txid cache outlives an index generation, so it may only hold what a
+// reorg cannot replace: blocks in the main body. With promotion lagging, a
+// block deeper than the horizon is still in the recent tier and can still
+// be unwound — it must not be cacheable.
+@(test)
+test_txid_cache_excludes_tier_blocks :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+	w.cfg.promote_batch = 4096 // promotion never catches up in this test
+
+	sbufA: [22]byte
+	script_a := bb_script(0x4D, sbufA[:])
+	prev: [32]u8
+	for i in 0 ..< 3 {
+		prev, _ = world_coinbase(t, &w, prev, script_a, u32(i + 1))
+	}
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	for i in 3 ..< 10 {
+		prev, _ = world_coinbase(t, &w, prev, script_a, u32(i + 1))
+	}
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	defer hugin.index_close(idx)
+
+	testing.expect(t, idx.recent != nil && len(idx.recent.blocks) > 0, "the tier must hold blocks")
+	if idx.recent == nil || len(idx.recent.blocks) == 0 {return}
+	lowest := idx.recent.blocks[0].height
+	// The case under test: a tier block deeper than the horizon.
+	testing.expectf(t, int(lowest) + 2 < len(idx.chain), "tier starts at %d of %d: no lag to test", lowest, len(idx.chain))
+	testing.expect(t, !hugin.txid_cacheable(idx, lowest), "a block still in the tier can be reorged away; its txids must not be cached")
+	if lowest > 0 {
+		testing.expect(t, hugin.txid_cacheable(idx, lowest - 1), "main-body blocks stay cacheable")
+	}
 }

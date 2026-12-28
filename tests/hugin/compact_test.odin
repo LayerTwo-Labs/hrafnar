@@ -4,7 +4,9 @@ package hugin_tests
 // cfg.compact — prefix keys on disk, verification at query time. Balances
 // and every lookup must come out identical to exact mode.
 
+import "core:fmt"
 import "core:log"
+import "core:strings"
 import "core:testing"
 
 import hugin "../../hugin"
@@ -43,13 +45,18 @@ test_compact_queries :: proc(t: ^testing.T) {
 
 	// Wrong-mode open must refuse. (The refusal logs an error by design;
 	// silence it so the runner doesn't count it as a test failure.)
+	// The runner reports failures through the logger, so nothing may be
+	// asserted while it is muted: collect inside, assert outside.
+	wrong_err: hugin.Error
 	{
 		context.logger = log.nil_logger()
 		wrong := w.cfg
 		wrong.compact = false
-		_, werr := hugin.index_open(wrong)
-		testing.expect_value(t, werr, hugin.Error(hugin.Usage_Error.Bad_Config))
+		wrong_idx, werr := hugin.index_open(wrong)
+		wrong_err = werr
+		if werr == nil {hugin.index_close(wrong_idx)}
 	}
+	testing.expect_value(t, wrong_err, hugin.Error(hugin.Usage_Error.Bad_Config))
 
 	idx, oerr := hugin.index_open(w.cfg)
 	testing.expect_value(t, oerr, nil)
@@ -106,6 +113,22 @@ test_compact_queries :: proc(t: ^testing.T) {
 	testing.expect(t, mfound, "merkle must resolve")
 	testing.expect_value(t, pos, u32(1))
 	delete(branch)
+
+	// Esplora's paged transaction list — the endpoint wallets sync through
+	// — returned 500 on every compact index: it asked for exact history
+	// rows, which a compact index does not have.
+	ctx := hugin.Electrum_Ctx {
+		idx     = idx,
+		version = "hrafnar compacttest",
+	}
+	shx: [64]byte
+	path := fmt.tprintf("/scripthash/%s/txs", hex64(sh_a, shx[:]))
+	status, _, resp := hugin.esplora_handle(&ctx, "GET", path, "", context.temp_allocator)
+	testing.expectf(t, status == 200, "compact /txs: status %d (%q)", status, resp)
+	hb: [64]byte
+	testing.expect(t, strings.contains(resp, hugin.txid_to_hex(spend_id, hb[:])), "compact /txs is missing the spend")
+	// And the coinbase must say so.
+	testing.expect(t, strings.contains(resp, `"is_coinbase":true`), "coinbase inputs must be reported as coinbase")
 }
 
 @(test)

@@ -309,6 +309,16 @@ Daemon_State :: struct {
 	cp_height:  u32,
 	cp_hash:    [32]u8,
 	recent_len: i64,
+	// One per keyspace manifest. A cycle that only compacts moves neither
+	// the checkpoint nor recent.log, but it does replace run files — and
+	// the served generation must be reopened before those are removed.
+	manifests:  [3]Manifest_Stamp,
+}
+
+Manifest_Stamp :: struct {
+	size:  i64,
+	mtime: i64,
+	inode: u128,
 }
 
 daemon_state_snapshot :: proc(cfg: Config) -> (s: Daemon_State) {
@@ -319,6 +329,15 @@ daemon_state_snapshot :: proc(cfg: Config) -> (s: Daemon_State) {
 	}
 	if info, serr := os.stat(fmt.tprintf("%s/%s", cfg.index_dir, RECENT_LOG_NAME), context.temp_allocator); serr == nil {
 		s.recent_len = info.size
+	}
+	for name, i in ([3]string{"history", "txloc", "spends"}) {
+		if info, serr := os.stat(fmt.tprintf("%s/%s/MANIFEST", cfg.index_dir, name), context.temp_allocator); serr == nil {
+			s.manifests[i] = {
+				size  = info.size,
+				mtime = time.time_to_unix_nano(info.modification_time),
+				inode = info.inode,
+			}
+		}
 	}
 	return
 }
@@ -372,6 +391,10 @@ daemon_run :: proc(
 		log.errorf("hrafnar: a daemon is already serving %s", cfg.index_dir)
 		return Usage_Error.Bad_Config
 	}
+	// And any other writer: a one-shot `index` or `catchup` still running
+	// against this directory has no socket to probe.
+	lock := index_lock_acquire(cfg.index_dir) or_return
+	defer index_lock_release(&lock)
 	// The loop resets the temp allocator every iteration, and the deferred
 	// cleanup below outlives all of them: the socket path needs a stable
 	// allocation.
@@ -518,6 +541,17 @@ daemon_run :: proc(
 		mp_ptr = &mp
 		log.infof("hrafnar: mempool tracking via rpc %v", rc.endpoint)
 	}
+	// Teardown order matters and is the reverse of these defers: the
+	// query workers stop first (registered last, below), then the two
+	// runner threads, and only then is what they all use freed. The
+	// mempool and RPC client used to be destroyed while both runners were
+	// still running — for as long as a promotion took to notice the stop.
+	defer if rc_ptr != nil {
+		rpc_destroy(&rc)
+	}
+	defer if mp_ptr != nil {
+		mempool_destroy(&mp)
+	}
 	defer if mp_runner.thread != nil {mempool_runner_stop(&mp_runner)}
 	if mp_ptr != nil {
 		mempool_runner_start(&mp_runner, mp_ptr, &slot, rpc_mempool_source(&rpc_src))
@@ -525,13 +559,7 @@ daemon_run :: proc(
 
 	cu_runner: Catchup_Runner
 	defer if cu_runner.thread != nil {catchup_runner_stop(&cu_runner)}
-	catchup_runner_start(&cu_runner, cfg, &slot, poll_seconds)
-	defer if mp_ptr != nil {
-		mempool_destroy(&mp)
-	}
-	defer if rc_ptr != nil {
-		rpc_destroy(&rc)
-	}
+	catchup_runner_start(&cu_runner, cfg, &slot, poll_seconds, context.allocator, mp_ptr)
 
 	// Electrum server: shares this thread via the nbio event loop.
 	es_ctx: Electrum_Ctx
@@ -577,6 +605,7 @@ daemon_run :: proc(
 				cfg.query_workers,
 			)
 			es.pool = pool
+			pool.fault_injection = cfg.debug_fault_injection
 			log.infof("hrafnar: %d query workers", cfg.query_workers)
 			if cfg.electrum {
 				if eserr := electrum_listen(&es, cfg.electrum_bind); eserr != nil {
@@ -591,6 +620,25 @@ daemon_run :: proc(
 		}
 	}
 	defer if nbio_acquired {nbio.release_thread_event_loop()}
+	// Runs on EVERY exit, including the fatal-catch-up return inside the
+	// loop, which used to skip it and leave query workers running against
+	// an index slot that was then emptied.
+	defer if es_active {
+		// Close the listener, let workers finish, apply their leftovers,
+		// then give in-flight nbio operations a few ticks to complete.
+		electrum_stop(&es)
+		if es.pool != nil {
+			electrum_pool_stop(es.pool)
+			electrum_pool_drain(&es)
+		}
+		for _ in 0 ..< 5 {
+			nbio.tick(20 * time.Millisecond)
+		}
+		if es.pool != nil {
+			free(es.pool)
+		}
+		electrum_server_destroy(&es)
+	}
 
 	for !daemon_should_stop(stop) {
 		if es_active {
@@ -656,22 +704,6 @@ daemon_run :: proc(
 		free_all(context.temp_allocator)
 	}
 
-	if es_active {
-		// Close the listener, let workers finish, apply their leftovers,
-		// then give in-flight nbio operations a few ticks to complete.
-		electrum_stop(&es)
-		if es.pool != nil {
-			electrum_pool_stop(es.pool)
-			electrum_pool_drain(&es)
-		}
-		for _ in 0 ..< 5 {
-			nbio.tick(20 * time.Millisecond)
-		}
-		if es.pool != nil {
-			free(es.pool)
-		}
-		electrum_server_destroy(&es)
-	}
 	log.infof("hrafnar: daemon shutting down")
 	return nil
 }
@@ -748,9 +780,38 @@ serve_connection :: proc(idx: ^Index, mp: ^Mempool, conn: posix.FD) {
 	defer posix.close(conn)
 
 	buf: [1024]byte
-	total := 0
+	line := unix_read_request(conn, buf[:])
+	if line == "" {
+		return
+	}
+
+	if mp != nil {
+		sync.rw_mutex_shared_lock(&mp.lock)
+	}
+	response := serve_request(idx, mp, line, context.temp_allocator)
+	if mp != nil {
+		sync.rw_mutex_shared_unlock(&mp.lock)
+	}
+	send_all(conn, transmute([]byte)response)
+}
+
+UNIX_REQUEST_TIMEOUT_SECONDS :: 5
+
+// unix_read_request reads the one request line of a query-socket
+// connection into buf. The socket gets receive and send timeouts first: a
+// client that connects and then says nothing (or never reads its answer)
+// used to hold a query worker — or, without a pool, the serve loop itself
+// — for as long as it liked.
+unix_read_request :: proc(conn: posix.FD, buf: []byte) -> string {
+	timeout := posix.timeval {
+		tv_sec = UNIX_REQUEST_TIMEOUT_SECONDS,
+	}
+	posix.setsockopt(conn, posix.SOL_SOCKET, .RCVTIMEO, &timeout, size_of(timeout))
+	posix.setsockopt(conn, posix.SOL_SOCKET, .SNDTIMEO, &timeout, size_of(timeout))
+	total: int
 	for total < len(buf) {
-		n := posix.recv(conn, &buf[total], c.size_t(len(buf) - total), {})
+		room: int = len(buf) - total
+		n := posix.recv(conn, &buf[total], c.size_t(room), {})
 		if n <= 0 {
 			break
 		}
@@ -759,17 +820,11 @@ serve_connection :: proc(idx: ^Index, mp: ^Mempool, conn: posix.FD) {
 			break
 		}
 	}
-	if total == 0 {
-		return
-	}
+	return string(buf[:total])
+}
 
-	if mp != nil {
-		sync.rw_mutex_shared_lock(&mp.lock)
-	}
-	response := serve_request(idx, mp, string(buf[:total]), context.temp_allocator)
-	if mp != nil {
-		sync.rw_mutex_shared_unlock(&mp.lock)
-	}
+// unix_send_response writes a response to a query-socket connection.
+unix_send_response :: proc(conn: posix.FD, response: string) {
 	send_all(conn, transmute([]byte)response)
 }
 

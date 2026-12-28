@@ -32,7 +32,7 @@ c_txloc_scan :: proc(
 ) {
 	txid := txid
 	bucket := munin.bucket_of(txid[:], db.cfg.bucket_bits) or_return
-	it := munin.iter_make_bucket(db, bucket, context.temp_allocator)
+	it := munin.iter_make_bucket(db, bucket, context.temp_allocator, txid[:8])
 	defer {
 		munin.iter_close(it)
 		free(it, context.temp_allocator)
@@ -134,7 +134,7 @@ c_history_resolved :: proc(
 	cands := make([dynamic]C_History_Cand, context.temp_allocator)
 	{
 		bucket := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits) or_return
-		it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator)
+		it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator, sh[:8])
 		defer {
 			munin.iter_close(it)
 			free(it, context.temp_allocator)
@@ -343,7 +343,7 @@ c_spends_lookup :: proc(
 ) {
 	txid := txid
 	bucket := munin.bucket_of(txid[:], idx.db_spends.cfg.bucket_bits) or_return
-	it := munin.iter_make_bucket(idx.db_spends, bucket, context.temp_allocator)
+	it := munin.iter_make_bucket(idx.db_spends, bucket, context.temp_allocator, txid[:8])
 	defer {
 		munin.iter_close(it)
 		free(it, context.temp_allocator)
@@ -401,7 +401,7 @@ query_history_count :: proc(idx: ^Index, sh: [32]u8) -> (count: int, err: Error)
 		return len(entries), nil
 	}
 	bucket := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits) or_return
-	it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator)
+	it := munin.iter_make_bucket(idx.db_history, bucket, context.temp_allocator, sh[:8])
 	defer {
 		munin.iter_close(it)
 		free(it, context.temp_allocator)

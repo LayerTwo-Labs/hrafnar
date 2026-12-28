@@ -95,7 +95,7 @@ network = mainnet
 ;electrum_max_history = 5000   ; refuse scripthash queries above this many
                                ; history rows (protects the serve thread
                                ; from whale-address scans; balance queries
-                               ; are never capped)
+                               ; are never capped). 0 = no limit.
 
 ; --- esplora HTTP API ---------------------------------------------------
 ; Blockstream-esplora-compatible REST API: decoded transactions, address
@@ -111,3 +111,10 @@ network = mainnet
 ; throughput flat while latency climbs with client count — that means the
 ; pool is the bottleneck. contrib/loadtest.ts measures exactly that.
 ;query_workers = 8
+
+; Block cache per database handle, in MiB (default 256). The index is three
+; databases and the daemon holds two sets of handles — three for a moment
+; when a new block is published — so the caches can add up to roughly
+; 9 x this figure at the very worst, 6 x normally. Lower it on a small
+; machine; the cost is more disk reads per query.
+;cache_mb = 256

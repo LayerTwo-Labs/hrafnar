@@ -473,3 +473,196 @@ test_mempool_runner_thread :: proc(t: ^testing.T) {
 	testing.expect(t, changed, "runner reported no touched scripthashes")
 	testing.expect(t, len(touched) > 0, "touched set should name the affected scripthashes")
 }
+
+// A transaction that has just confirmed must not be counted twice.
+//
+// The index generation is swapped by the catch-up thread; the mempool was
+// pruned only by its own sync, seconds later (never, while the node's RPC
+// is down). In between the transaction was in both: balance reported its
+// amount as confirmed AND unconfirmed, history listed the txid twice, and
+// the new-block notification carried a status hash computed over that.
+// index_publish swaps the generation and drops what it confirms together.
+@(test)
+test_publish_drops_confirmed_from_mempool :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+
+	COIN :: u64(100_000_000)
+	sbufA, sbufB: [22]byte
+	script_a := bb_script(0x3A, sbufA[:])
+	script_b := bb_script(0x3B, sbufB[:])
+	sh_b := hugin.scripthash(script_b)
+
+	h0, cb0_id := world_coinbase(t, &w, {}, script_a, 1)
+	h1, _ := world_coinbase(t, &w, h0, script_a, 2)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	slot := hugin.Index_Slot {
+		cur = idx,
+	}
+	defer hugin.index_slot_swap(&slot, nil)
+
+	node: Fake_Node
+	node.raws = make(map[[32]u8][]byte)
+	defer {
+		delete(node.raws)
+		delete(node.txids)
+	}
+	mp: hugin.Mempool
+	hugin.mempool_init(&mp)
+	defer hugin.mempool_destroy(&mp)
+
+	// Two unconfirmed payments to B; only the first is about to confirm.
+	pay, pay_id := bb_tx({{prev = {cb0_id, 0}}}, {{49 * COIN, script_b}})
+	append(&w.tx_raws, pay)
+	fake_add(&node, pay, pay_id)
+	added, _, _, serr := hugin.mempool_sync(&mp, idx, fake_source(&node))
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, added, 1)
+
+	balance :: proc(slot: ^hugin.Index_Slot, mp: ^hugin.Mempool, sh: [32]u8) -> string {
+		cur := hugin.index_slot_get(slot)
+		defer hugin.index_release(cur)
+		ctx := hugin.Electrum_Ctx {
+			idx = cur,
+			mp  = mp,
+		}
+		hb: [64]byte
+		// Electrum scripthashes are byte-reversed on the wire.
+		rev: [32]u8
+		for i in 0 ..< 32 {rev[i] = sh[31 - i]}
+		req := fmt.tprintf(`{{"id":1,"method":"blockchain.scripthash.get_balance","params":["%s"]}}`, hex64(rev, hb[:]))
+		return hugin.electrum_handle(&ctx, req, context.temp_allocator)
+	}
+	before := balance(&slot, &mp, sh_b)
+	testing.expectf(t, strings.contains(before, `"confirmed":0`) && strings.contains(before, `"unconfirmed":4900000000`), "before the block: %q", before)
+
+	// The payment confirms in block 2. The node's mempool has not been
+	// polled again, so the tracker still holds it.
+	cb2, _ := bb_tx(nil, {{50 * COIN, script_a}}, 3)
+	append(&w.tx_raws, cb2)
+	blk2, _ := bb_block(h1, {cb2, pay}, 3)
+	append(&w.blocks, blk2)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	fresh, ferr := hugin.index_open(w.cfg)
+	testing.expect_value(t, ferr, nil)
+	if ferr != nil {return}
+	hugin.index_publish(&slot, fresh, &mp)
+
+	testing.expect_value(t, hugin.mempool_size(&mp), 0)
+	after := balance(&slot, &mp, sh_b)
+	testing.expectf(t, strings.contains(after, `"confirmed":4900000000`) && strings.contains(after, `"unconfirmed":0`), "after the block the payment is counted twice or not at all: %q", after)
+}
+
+@(private = "file")
+Flaky_Node :: struct {
+	using node: Fake_Node,
+	fail_fetch: bool,
+}
+
+@(private = "file")
+flaky_fetch_many :: proc(user: rawptr, txids: [][32]u8) -> ([][]byte, bool) {
+	n := cast(^Flaky_Node)user
+	if n.fail_fetch {
+		return nil, false
+	}
+	return fake_fetch_many(&n.node, txids)
+}
+
+// Three properties of the sync's prepare/apply split:
+//  - a chain of unconfirmed transactions listed child-first lands in ONE
+//    cycle (prepared entries resolve against each other);
+//  - a batch prepared against an index generation that has since been
+//    replaced is dropped, not applied;
+//  - addresses touched by evictions are reported even when the fetch that
+//    follows fails (they used to be lost, leaving subscribers stale).
+@(test)
+test_mempool_sync_prepare_apply :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 2)
+	defer world_destroy(&w)
+
+	COIN :: u64(100_000_000)
+	sbufA, sbufB: [22]byte
+	script_a := bb_script(0xAA, sbufA[:])
+	script_b := bb_script(0xAB, sbufB[:])
+	sh_b := hugin.scripthash(script_b)
+
+	h0, cb0_id := world_coinbase(t, &w, {}, script_a, 1)
+	_, cb1_id := world_coinbase(t, &w, h0, script_a, 2)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	idx, oerr := hugin.index_open(w.cfg)
+	testing.expect_value(t, oerr, nil)
+	if oerr != nil {return}
+	defer hugin.index_close(idx)
+
+	node: Flaky_Node
+	node.raws = make(map[[32]u8][]byte)
+	defer {
+		for _, r in node.raws {delete(r)}
+		delete(node.raws)
+		delete(node.txids)
+	}
+	src := hugin.Mempool_Source{user = &node, list = fake_list, fetch_many = flaky_fetch_many}
+
+	mp: hugin.Mempool
+	hugin.mempool_init(&mp)
+	defer hugin.mempool_destroy(&mp)
+
+	// A chain of six, listed deepest child first.
+	CHAIN :: 6
+	raws: [CHAIN][]byte
+	ids: [CHAIN][32]u8
+	prev := cb0_id
+	amount := u64(50) * COIN
+	for i in 0 ..< CHAIN {
+		amount -= COIN
+		raws[i], ids[i] = bb_tx({{prev = {prev, 0}}}, {{amount, script_b}})
+		prev = ids[i]
+	}
+	for i := CHAIN - 1; i >= 0; i -= 1 {
+		fake_add(&node.node, raws[i], ids[i])
+	}
+	added, _, _, serr := hugin.mempool_sync(&mp, idx, src)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, added, CHAIN)
+	testing.expect_value(t, hugin.mempool_size(&mp), CHAIN)
+	// Every link funds B and all but the last are spent again: net = the tip.
+	delta, _ := hugin.mempool_delta(&mp, sh_b)
+	testing.expect_value(t, delta, i64(amount))
+
+	// A stale generation: nothing is applied, and it is retried next cycle.
+	other, other_id := bb_tx({{prev = {cb1_id, 0}}}, {{40 * COIN, script_b}})
+	fake_add(&node.node, other, other_id)
+	added, _, _, serr = hugin.mempool_sync(&mp, idx, src, 1000, nil, mp.publishes + 1)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, added, 0)
+	testing.expect_value(t, hugin.mempool_size(&mp), CHAIN)
+	added, _, _, serr = hugin.mempool_sync(&mp, idx, src, 1000, nil, mp.publishes)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, added, 1)
+
+	// An eviction, with the fetch of a newcomer failing in the same cycle.
+	fake_remove(&node.node, other_id)
+	newcomer, newcomer_id := bb_tx({{prev = {cb1_id, 0}}}, {{39 * COIN, script_a}})
+	fake_add(&node.node, newcomer, newcomer_id)
+	node.fail_fetch = true
+	touched := make(map[[32]u8]struct {})
+	defer delete(touched)
+	removed: int
+	_, removed, _, serr = hugin.mempool_sync(&mp, idx, src, 1000, &touched)
+	testing.expect_value(t, serr, hugin.Error(hugin.Usage_Error.Rpc_Unavailable))
+	testing.expect_value(t, removed, 1)
+	testing.expect(t, sh_b in touched, "the evicted transaction's address must be reported despite the failed fetch")
+}

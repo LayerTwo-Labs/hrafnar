@@ -23,6 +23,9 @@ import munin "../munin"
 // Buckets holding more runs than this after promotion get compacted.
 COMPACT_RUN_THRESHOLD :: 4
 
+// Staged merges per keyspace before their manifest is rewritten once.
+COMPACT_PUBLISH_BATCH :: 256
+
 // How long a compaction sweep may run before yielding back. After a cycle
 // that indexed blocks the budget is short, because the caller does not
 // publish the new tip until catchup_run returns; on an idle cycle it can
@@ -125,18 +128,26 @@ catchup_run :: proc(
 	// Databases open lazily (manifest reads only), so opening them up
 	// front is cheap — and the promotion-crash reconcile below needs them
 	// before anything else happens.
-	db_history := munin.db_open(index_subdir(cfg, "history"), allocator) or_return
+	db_history := munin.db_open(index_subdir(cfg, "history"), allocator, false, cfg.cache_bytes) or_return
 	defer munin.db_close(db_history)
-	db_txloc := munin.db_open(index_subdir(cfg, "txloc"), allocator) or_return
+	db_txloc := munin.db_open(index_subdir(cfg, "txloc"), allocator, false, cfg.cache_bytes) or_return
 	defer munin.db_close(db_txloc)
-	db_spends := munin.db_open(index_subdir(cfg, "spends"), allocator) or_return
+	db_spends := munin.db_open(index_subdir(cfg, "spends"), allocator, false, cfg.cache_bytes) or_return
 	defer munin.db_close(db_spends)
+	// Compaction below runs beside the index generation that is being
+	// served, which holds its own read-only handles on these directories.
+	// Unlinking a merged-away run at once broke every query that reached
+	// it until the next refresh. The files are removed by the db_open of
+	// the following cycle instead, after the new generation is published.
+	db_history.keep_retired_files = true
+	db_txloc.keep_retired_files = true
+	db_spends.keep_retired_files = true
 
 	// A crash between promotion's munin commit and the tier drop leaves
 	// blocks represented in BOTH tiers — queries then fail loudly with
 	// Duplicate_Key rather than serve wrong data. Detect and heal it here,
 	// before anything reads.
-	reconcile_interrupted_promotion(rt, db_history, db_txloc, db_spends) or_return
+	reconcile_interrupted_promotion(cfg, rt, db_history, db_txloc, db_spends) or_return
 
 	// --- rebuild the header DAG and select the most-work chain ------------
 	// Incremental: headers.dat already carries every known main-chain
@@ -162,12 +173,17 @@ catchup_run :: proc(
 		header_dag_add(&dag, e)
 	}
 
-	// Any block that can still matter arrived no earlier than the block at
-	// tip - horizon, so it lives in that block's file or a later one.
+	// A fork block that can still matter sits within the horizon. A NEW
+	// block is another matter: a node downloads blocks out of height order
+	// while it syncs (up to CATCHUP_SCAN_MARGIN ahead of its tip), so a
+	// block above our tip can already be on disk in a file older than
+	// those of the last few indexed blocks, waiting for its parent. The
+	// window therefore reaches back over that margin as well.
 	window_start: u32 = 0
 	if len(old_chain) > 0 {
-		window_start = old_chain[max(0, len(old_chain) - 1 - int(cfg.horizon))].file_no
-		for &sh in old_chain[max(0, len(old_chain) - 1 - int(cfg.horizon)):] {
+		from := max(0, len(old_chain) - 1 - int(cfg.horizon) - CATCHUP_SCAN_MARGIN)
+		window_start = old_chain[from].file_no
+		for &sh in old_chain[from:] {
 			window_start = min(window_start, sh.file_no)
 		}
 	}
@@ -181,23 +197,41 @@ catchup_run :: proc(
 		if cancelled(cancel) {
 			return Usage_Error.Cancelled
 		}
-		blkfile_map(&f) or_return
+		catchup_scan_file(&dag, &f, config_magic(cfg)) or_return
 		scanned += 1
-		it: Blk_Record_Iter
-		blk_record_iter_init(&it, &f, config_magic(cfg))
-		for {
-			rec, ok := blk_record_iter_next(&it)
-			if !ok {break}
-			e := header_entry_from_record(&f, rec) or_return
-			header_dag_add(&dag, e)
-		}
-		if it.err != nil {
-			return it.err
-		}
 		if time.duration_seconds(time.since(last_report)) >= 5 {
 			last_report = time.now()
 			log.infof("hugin: catch-up: scanning tail headers, %d files done", scanned)
 		}
+	}
+
+	// The margin is a property of how nodes usually behave, not a
+	// guarantee. The certain sign that the window was too short is a
+	// scanned block whose parent is nowhere in the DAG: the parent is in
+	// an older file (or not downloaded yet). Reach back file by file until
+	// every parent is found, within a bound — without this, the chain
+	// stopped one block short of the missing parent and stayed there for
+	// good, whatever arrived afterwards.
+	widened := 0
+	for fi := len(files) - 1; fi >= 0 && widened < CATCHUP_WIDEN_FILES; fi -= 1 {
+		f := &files[fi]
+		if f.file_no >= window_start {
+			continue
+		}
+		if !header_dag_has_orphans(&dag, len(old_chain)) {
+			break
+		}
+		if cancelled(cancel) {
+			return Usage_Error.Cancelled
+		}
+		catchup_scan_file(&dag, f, config_magic(cfg)) or_return
+		widened += 1
+	}
+	if widened > 0 {
+		log.infof(
+			"hugin: catch-up: a block's parent was outside the scan window; read %d older blk files to look for it",
+			widened,
+		)
 	}
 	log.debugf("hugin: catch-up: scanned %d tail files (window from blk%05d)", scanned, window_start)
 
@@ -245,11 +279,43 @@ catchup_run :: proc(
 	// The main body's tip: everything below the recent tier's lowest block
 	// is immutable.
 	main_tip := int(cp_height)
+	tier_reaches := int(cp_height) // how far up the tier (or main body) really has rows
 	if len(rt.blocks) > 0 {
 		main_tip = int(rt.blocks[0].height) - 1
+		// The log is replayed as a prefix, so damage can only cost the
+		// tail: a torn or corrupt record drops it and everything after.
+		// Those blocks have rows nowhere, whatever the checkpoint says.
+		for i in 1 ..< len(rt.blocks) {
+			if rt.blocks[i].height != rt.blocks[i - 1].height + 1 {
+				log.errorf("hugin: recent tier is not contiguous at height %d", rt.blocks[i].height)
+				return Corruption.Bad_Record
+			}
+		}
+		tier_reaches = int(rt.blocks[len(rt.blocks) - 1].height)
+	} else {
+		// An empty tier is only right when the checkpoint block itself is
+		// in the main body (straight after a bulk build). Otherwise the
+		// tier was lost — recent.log deleted, or damaged from its first
+		// record — and assuming "main body ends at the checkpoint" would
+		// silently drop every block that was in it. Find the real end.
+		old_tip := min(int(cp_height), len(old_chain) - 1)
+		mt := main_body_tip_probe(old_chain, old_tip, files, file_index, db_txloc, cfg.compact) or_return
+		if mt < 0 {
+			log.errorf("hugin: the main body holds none of the indexed chain; rebuild the index")
+			return Corruption.Bad_Record
+		}
+		main_tip = mt
+		tier_reaches = mt
+	}
+	if tier_reaches < int(cp_height) {
+		log.warnf(
+			"hugin: the recent tier ends at height %d but the checkpoint is at %d — blocks were lost from recent.log; re-indexing them",
+			tier_reaches,
+			cp_height,
+		)
 	}
 
-	indexed_tip := int(cp_height)
+	indexed_tip := min(int(cp_height), tier_reaches)
 	if fork < indexed_tip {
 		if fork < main_tip {
 			log.fatalf(
@@ -265,6 +331,42 @@ catchup_run :: proc(
 		if report != nil {
 			report.reorg = true
 		}
+	}
+
+	// The tier must agree with the chosen chain block for block, whatever
+	// the checkpoint says. The unwind above is driven by headers.dat and
+	// the checkpoint, and both can be BEHIND the tier: a cycle appends
+	// blocks to recent.log first and writes those two last, so a crash or
+	// a failed write between leaves tier blocks the checkpoint does not
+	// know about. If one of those is then reorged out, `fork` equals the
+	// stale checkpoint height, nothing above it is unwound, and the
+	// orphaned block is served — and later promoted into the main body,
+	// where it can never be removed. So check the tier itself.
+	for b in rt.blocks {
+		if int(b.height) < len(new_chain) && new_chain[b.height].hash == b.hash {
+			continue
+		}
+		log.warnf(
+			"hugin: recent tier block at height %d is not on the best chain (left by an interrupted cycle); unwinding from there",
+			b.height,
+		)
+		keep_to := b.height - 1 if b.height > 0 else 0
+		if int(keep_to) < main_tip {
+			// Cannot happen while the tier sits directly above the main
+			// body; refuse rather than guess if it ever does.
+			log.fatalf(
+				"hugin: recent tier disagrees with the best chain at height %d, at or below the immutable main body (tip %d); rebuild from scratch with `hugin index`.",
+				b.height,
+				main_tip,
+			)
+			return Usage_Error.Reorg_Too_Deep
+		}
+		recent_truncate_above(rt, keep_to) or_return
+		indexed_tip = min(indexed_tip, int(keep_to))
+		if report != nil {
+			report.reorg = true
+		}
+		break
 	}
 
 	// A crash after tier appends but before the checkpoint write leaves the
@@ -320,7 +422,7 @@ catchup_run :: proc(
 			workers    = resolve_workers,
 			compact    = cfg.compact,
 		}
-		rc.cancel_flag = cancelled(cancel)
+		rc.cancel = cancel
 
 		deobf := make([dynamic]byte, allocator)
 		defer delete(deobf)
@@ -461,37 +563,55 @@ index_subdir :: proc(cfg: Config, name: string) -> string {
 	return fmt.tprintf("%s/%s", cfg.index_dir, name)
 }
 
-// reconcile_interrupted_promotion probes each tier block against the main
-// body: fully promoted blocks lose their tier copy (the crash happened
-// after commit, before drop); a partially promoted block (some keyspaces
-// committed, others not — a millisecond-wide window) cannot be healed
-// automatically and demands a rebuild, loudly.
-@(private = "file")
-reconcile_interrupted_promotion :: proc(
+// Promotion_State says how far a promotion got in each keyspace, measured
+// by probing the main body for the first row of each tier block.
+// Promotion commits history, then txloc, then spends, so after a clean one
+// all three agree; after an interrupted one they may not.
+Promotion_State :: struct {
+	h_top:           i64, // highest tier height whose history rows are in the main body; -1 none
+	t_top:           i64, // same, txloc
+	s_top:           i64, // highest tier height whose spends rows were FOUND there; -1 none
+	s_first_missing: i64, // lowest tier height that has spends rows which are NOT there; -1 none
+}
+
+// promotion_target is the height the promotion was heading for.
+promotion_target :: proc(st: Promotion_State) -> i64 {
+	return max(st.h_top, st.t_top, st.s_top)
+}
+
+// promotion_consistent: every keyspace holds exactly the blocks through
+// promotion_target.
+promotion_consistent :: proc(st: Promotion_State) -> bool {
+	target := promotion_target(st)
+	return st.h_top == target && st.t_top == target && (st.s_first_missing < 0 || st.s_first_missing > target)
+}
+
+@(private)
+promotion_state :: proc(
 	rt: ^Recent_Tier,
 	db_history: ^munin.Db,
 	db_txloc: ^munin.Db,
 	db_spends: ^munin.Db,
+	compact: bool,
 ) -> (
+	st: Promotion_State,
 	err: Error,
 ) {
-	if len(rt.blocks) == 0 {
-		return nil
-	}
+	st = {-1, -1, -1, -1}
 	probes := recent_probe_blocks(rt) or_return
-
-	// Compact indexes are probed with the derived compact keys; identity
-	// fields inside the key make an exact get reliable (see rows.odin).
-	compact := format_read(rt.dir)
-
-	drop_to := -1
-	dropped := 0
+	h_open, t_open := true, true
 	for &p in probes {
+		if !h_open && !t_open {
+			break // neither keyspace holds this block's predecessor: nothing above is promoted
+		}
 		// Every block funds at least its coinbase outputs and locates at
 		// least one transaction, so history and txloc probes always exist.
 		h_probe := p.h_key[:]
 		t_probe := p.t_key[:]
 		s_probe := p.s_key[:]
+		// Compact indexes are probed with the derived compact keys;
+		// identity fields inside the key make an exact get reliable (see
+		// rows.odin).
 		ch: [C_HISTORY_ROW_SIZE]u8
 		ct: [C_TXLOC_ROW_SIZE]u8 // conversion writes the value bytes too
 		cs: [C_SPENDS_ROW_SIZE]u8
@@ -503,52 +623,157 @@ reconcile_interrupted_promotion :: proc(
 			t_probe = ct[:C_TXLOC_KEY_LEN]
 			s_probe = cs[:C_SPENDS_KEY_LEN]
 		}
-		_, h_found, herr := munin.db_get(db_history, h_probe, context.temp_allocator)
-		if herr != nil {
-			return herr
+		if h_open {
+			_, found := munin.db_get(db_history, h_probe, context.temp_allocator) or_return
+			if found {st.h_top = i64(p.height)} else {h_open = false}
 		}
-		_, t_found, terr := munin.db_get(db_txloc, t_probe, context.temp_allocator)
-		if terr != nil {
-			return terr
+		if t_open {
+			_, found := munin.db_get(db_txloc, t_probe, context.temp_allocator) or_return
+			if found {st.t_top = i64(p.height)} else {t_open = false}
 		}
-		s_found := true
-		if p.n_spends > 0 {
-			_, sf, serr := munin.db_get(db_spends, s_probe, context.temp_allocator)
-			if serr != nil {
-				return serr
-			}
-			s_found = sf
+		if p.n_spends > 0 && st.s_first_missing < 0 {
+			_, found := munin.db_get(db_spends, s_probe, context.temp_allocator) or_return
+			if found {st.s_top = i64(p.height)} else {st.s_first_missing = i64(p.height)}
 		}
+	}
+	return st, nil
+}
 
-		if h_found && t_found && s_found {
-			drop_to = int(p.height)
-			dropped += 1
-			continue
-		}
-		if h_found || t_found || (p.n_spends > 0 && s_found) {
-			log.errorf(
-				"hugin: block %d is PARTIALLY promoted (history=%v txloc=%v spends=%v): " +
-				"an interrupted promotion left the keyspaces inconsistent; rebuild the index",
-				p.height,
-				h_found,
-				t_found,
-				s_found,
-			)
-			return Corruption.Bad_Record
-		}
-		break // clean boundary: this block and everything above is tier-only
+// reconcile_interrupted_promotion repairs what a promotion that did not
+// finish left behind.
+//
+// Fully promoted blocks (the stop came after the last commit, before the
+// tier drop) just lose their tier copy. A PARTIAL promotion — some
+// keyspaces committed, others not, because the process died or a commit
+// failed between them — used to be declared unrecoverable. It is not: the
+// tier still holds every row of those blocks, so the keyspaces that are
+// behind are promoted now and the result is exactly what the interrupted
+// run was producing. The blocks involved were already below the horizon
+// when that run chose them, and part of them is already immutable, so
+// finishing is the only consistent way out.
+@(private = "file")
+reconcile_interrupted_promotion :: proc(
+	cfg: Config,
+	rt: ^Recent_Tier,
+	db_history: ^munin.Db,
+	db_txloc: ^munin.Db,
+	db_spends: ^munin.Db,
+) -> (
+	err: Error,
+) {
+	if len(rt.blocks) == 0 {
+		return nil
+	}
+	st := promotion_state(rt, db_history, db_txloc, db_spends, format_read(rt.dir)) or_return
+	target := promotion_target(st)
+	if target < 0 {
+		return nil // clean: nothing in the tier is in the main body
 	}
 
-	if drop_to >= 0 {
+	if !promotion_consistent(st) {
 		log.warnf(
-			"hugin: recovering from an interrupted promotion: %d tier blocks up to height %d " +
-			"already live in the main body; dropping their tier copies",
-			dropped,
-			drop_to,
+			"hugin: finishing an interrupted promotion through height %d (history at %d, txloc at %d, spends missing from %d)",
+			target,
+			st.h_top,
+			st.t_top,
+			st.s_first_missing,
 		)
-		recent_drop_below(rt, u32(drop_to)) or_return
+		h_rows := make([dynamic]byte, context.temp_allocator)
+		t_rows := make([dynamic]byte, context.temp_allocator)
+		s_rows := make([dynamic]byte, context.temp_allocator)
+		if st.h_top < target {
+			clear(&h_rows); clear(&t_rows); clear(&s_rows)
+			recent_collect_below(rt, u32(target), &h_rows, &t_rows, &s_rows, st.h_top) or_return
+			promote_keyspace(cfg, db_history, h_rows[:], HISTORY_ROW_SIZE, HISTORY_KEY_LEN, .History) or_return
+			munin.db_commit(db_history) or_return
+		}
+		if st.t_top < target {
+			clear(&h_rows); clear(&t_rows); clear(&s_rows)
+			recent_collect_below(rt, u32(target), &h_rows, &t_rows, &s_rows, st.t_top) or_return
+			promote_keyspace(cfg, db_txloc, t_rows[:], TXLOC_ROW_SIZE, TXLOC_KEY_LEN, .Txloc) or_return
+			munin.db_commit(db_txloc) or_return
+		}
+		if st.s_first_missing >= 0 && st.s_first_missing <= target {
+			clear(&h_rows); clear(&t_rows); clear(&s_rows)
+			recent_collect_below(rt, u32(target), &h_rows, &t_rows, &s_rows, st.s_first_missing - 1) or_return
+			promote_keyspace(cfg, db_spends, s_rows[:], SPENDS_ROW_SIZE, SPENDS_KEY_LEN, .Spends) or_return
+			munin.db_commit(db_spends) or_return
+		}
 	}
+
+	dropped := 0
+	for b in rt.blocks {
+		if i64(b.height) <= target {dropped += 1}
+	}
+	log.warnf(
+		"hugin: recovering from an interrupted promotion: %d tier blocks up to height %d " +
+		"already live in the main body; dropping their tier copies",
+		dropped,
+		target,
+	)
+	recent_drop_below(rt, u32(target)) or_return
 	return nil
+}
+
+// block_in_main_body reports whether the main body's txloc keyspace holds
+// the first transaction of the block at hdr — that is, whether the block
+// was promoted (or bulk-built) into it.
+@(private)
+block_in_main_body :: proc(
+	hdr: ^Stored_Header,
+	files: []Blk_File,
+	file_index: map[u32]int,
+	db_txloc: ^munin.Db,
+	compact: bool,
+) -> (
+	found: bool,
+	err: Error,
+) {
+	fi, fok := file_index[hdr.file_no]
+	if !fok {
+		return false, Corruption.Truncated
+	}
+	blkfile_map(&files[fi]) or_return
+	deobf := make([dynamic]byte, context.temp_allocator)
+	block := blk_payload_bytes(&files[fi], hdr.offset, hdr.length, &deobf) or_return
+	it: Tx_Iter
+	tx_iter_init(&it, block) or_return
+	tx, ok := tx_iter_next(&it)
+	if !ok {
+		return false, it.err if it.err != nil else Error(Corruption.Bad_Transaction)
+	}
+	if compact {
+		mu: sync.Mutex
+		_, cfound := c_txloc_scan(db_txloc, files, file_index, &mu, tx.txid) or_return
+		return cfound, nil
+	}
+	txid := tx.txid
+	_, gfound := munin.db_get(db_txloc, txid[:], context.temp_allocator) or_return
+	return gfound, nil
+}
+
+// main_body_tip_probe finds the highest block at or below `from` that the
+// main body holds, walking the indexed chain downwards. Used only when the
+// tier cannot say where the main body ends.
+@(private)
+main_body_tip_probe :: proc(
+	chain: []Stored_Header,
+	from: int,
+	files: []Blk_File,
+	file_index: map[u32]int,
+	db_txloc: ^munin.Db,
+	compact: bool,
+) -> (
+	tip: int,
+	err: Error,
+) {
+	for h := min(from, len(chain) - 1); h >= 0; h -= 1 {
+		found := block_in_main_body(&chain[h], files, file_index, db_txloc, compact) or_return
+		if found {
+			return h, nil
+		}
+	}
+	return -1, nil
 }
 
 // catchup_index_block walks one block, emitting rows and resolving spends
@@ -567,7 +792,11 @@ Resolve_Ctx :: struct {
 	files_mu:   sync.Mutex,
 	workers:    int,
 	compact:    bool,
-	cancel_flag: bool, // mirrors the cycle's cancellation source
+	// The cycle's cancellation source itself (nil: only the process-wide
+	// stop flag), read live through cancelled(). It used to be a bool
+	// copied once when the batch began, so a stop requested after that
+	// never reached the workers and they finished the block regardless.
+	cancel:     ^bool,
 }
 
 // Below this many unresolved inputs the thread-spawn overhead isn't worth
@@ -609,7 +838,7 @@ resolve_worker_main :: proc(t: ^thread.Thread) {
 	defer delete(scratch)
 
 	for &j, i in w.jobs {
-		if i & 63 == 0 && sync.atomic_load(&w.rc.cancel_flag) {
+		if i & 63 == 0 && cancelled(w.rc.cancel) {
 			w.err = Usage_Error.Cancelled
 			return
 		}
@@ -647,6 +876,7 @@ catchup_index_block :: proc(
 
 	it: Tx_Iter
 	tx_iter_init(&it, block) or_return
+	it.verify_merkle = true
 	for {
 		tx, ok := tx_iter_next(&it)
 		if !ok {break}
@@ -1002,9 +1232,25 @@ compact_sweep :: proc(
 	defer runtime.default_temp_allocator_destroy(&cscratch)
 	cscratch_alloc := runtime.default_temp_allocator(&cscratch)
 
-	for db in ([]^munin.Db{db_history, db_txloc, db_spends}) {
+	// Merges are staged and published in batches: publishing rewrites the
+	// keyspace's whole manifest (every run in the database) with two
+	// fsyncs, and doing that once per bucket made a full sweep write the
+	// manifest tens of thousands of times. Whatever is staged is published
+	// on every way out of here that is not an error — a pause, a stop
+	// request, the end. After an error the staged merges are simply
+	// dropped with the handles; the manifest on disk never mentioned them.
+	dbs := [3]^munin.Db{db_history, db_txloc, db_spends}
+	publish :: proc(dbs: [3]^munin.Db) -> (err: Error) {
+		for db in dbs {
+			munin.db_compact_commit(db) or_return
+		}
+		return nil
+	}
+
+	for db in dbs {
 		for bucket in 0 ..< 1 << cfg.bucket_bits {
 			if cancelled(cancel) {
+				publish(dbs) or_return
 				return Usage_Error.Cancelled
 			}
 			if munin.db_bucket_run_count(db, u32(bucket)) <= COMPACT_RUN_THRESHOLD {
@@ -1013,7 +1259,10 @@ compact_sweep :: proc(
 			paused := false
 			{
 				context.temp_allocator = cscratch_alloc
-				munin.db_compact_bucket(db, u32(bucket)) or_return
+				munin.db_compact_bucket(db, u32(bucket), true) or_return
+				if munin.db_compact_staged(db) >= COMPACT_PUBLISH_BATCH {
+					munin.db_compact_commit(db) or_return
+				}
 				// Stat-based; runs in the scratch so it cannot accumulate.
 				paused = should_yield(yield)
 			}
@@ -1023,6 +1272,7 @@ compact_sweep :: proc(
 			free_all(cscratch_alloc)
 			done += 1
 			if paused {
+				publish(dbs) or_return
 				log.infof(
 					"hugin: merging runs: paused for a new block after %d/%d buckets (%v); resumes next cycle",
 					done,
@@ -1037,6 +1287,7 @@ compact_sweep :: proc(
 			}
 		}
 	}
+	publish(dbs) or_return
 	log.infof("hugin: compaction done in %v (%d buckets)", time.since(compact_start), done)
 	return nil
 }
@@ -1089,7 +1340,10 @@ promote_keyspace :: proc(
 				munin.ingest_abort(ing)
 				return Corruption.Bad_Record
 			}
-			munin.ingest_add(ing, row[:key_len], row[key_len:]) or_return
+			if aerr := munin.ingest_add(ing, row[:key_len], row[key_len:]); aerr != nil {
+				munin.ingest_abort(ing)
+				return aerr
+			}
 		}
 		_, ferr := munin.ingest_finish(ing)
 		if ferr != nil {
@@ -1112,6 +1366,7 @@ promote_keyspace :: proc(
 Catchup_Runner :: struct {
 	cfg:          Config,
 	slot:         ^Index_Slot,
+	mp:           ^Mempool, // optional: pruned of confirmed txs as each generation is published
 	poll_seconds: int,
 	stop:         bool, // atomic
 	fatal:        bool, // atomic: the loop must shut the daemon down
@@ -1132,9 +1387,11 @@ catchup_runner_start :: proc(
 	slot: ^Index_Slot,
 	poll_seconds: int,
 	allocator := context.allocator,
+	mp: ^Mempool = nil,
 ) {
 	r.cfg = cfg
 	r.slot = slot
+	r.mp = mp
 	r.poll_seconds = max(poll_seconds, 1)
 	r.allocator = allocator
 	r.touched = make(map[[32]u8]struct {}, allocator)
@@ -1209,6 +1466,44 @@ runner_should_yield :: proc(user: rawptr) -> bool {
 }
 
 @(private = "file")
+CATCHUP_FAILURES_BEFORE_ERROR :: 5
+
+// How far ahead of its validated tip a node fetches blocks (Bitcoin Core's
+// BLOCK_DOWNLOAD_WINDOW), and so how far back from ours the header scan
+// reaches for blocks written out of height order.
+CATCHUP_SCAN_MARGIN :: 1024
+// Bound on the older files read when a scanned block's parent is missing.
+// A parent the node has not downloaded yet looks the same as one in an
+// older file, so this is paid on every cycle until it arrives.
+CATCHUP_WIDEN_FILES :: 64
+
+@(private = "file")
+catchup_scan_file :: proc(dag: ^Header_Dag, f: ^Blk_File, magic: [4]u8) -> (err: Error) {
+	blkfile_map(f) or_return
+	it: Blk_Record_Iter
+	blk_record_iter_init(&it, f, magic)
+	for {
+		rec, ok := blk_record_iter_next(&it)
+		if !ok {break}
+		e := header_entry_from_record(f, rec) or_return
+		header_dag_add(dag, e)
+	}
+	return it.err
+}
+
+// header_dag_has_orphans reports whether any entry from index `from` on
+// names a parent the DAG does not hold.
+@(private = "file")
+header_dag_has_orphans :: proc(dag: ^Header_Dag, from: int) -> bool {
+	ZERO: [32]u8
+	for &e in dag.entries[min(from, len(dag.entries)):] {
+		if e.prev != ZERO && e.prev not_in dag.by_hash {
+			return true
+		}
+	}
+	return false
+}
+
 catchup_runner_main :: proc(t: ^thread.Thread) {
 	r := (^Catchup_Runner)(t.data)
 	// Own temp allocator, runtime kind — maps need cache-line alignment
@@ -1238,6 +1533,7 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 
 	state := daemon_state_snapshot(r.cfg)
 	last := time.now()
+	failures := 0
 
 	for !sync.atomic_load(&r.stop) {
 		due := time.duration_seconds(time.since(last)) >= f64(r.poll_seconds)
@@ -1251,7 +1547,14 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 		rep: Catchup_Report
 		rep.touched = make(map[[32]u8]struct {}, context.temp_allocator)
 		ry.started = time.now()
-		if cerr := catchup_run(r.cfg, &rep, &r.stop, &yield); cerr != nil {
+		// Snapshot the watched file BEFORE reading the chain, not after. A
+		// block the node wrote between this cycle's read of the blk files
+		// and a snapshot taken afterwards was already in the baseline, so
+		// nothing looked changed and it waited for the fallback poll (or
+		// the next block). Taken first, anything written since shows up as
+		// a change; at worst that costs one cycle that finds nothing new.
+		tip_watch_refresh(&watch, r.cfg)
+		if cerr := catchup_run(r.cfg, &rep, &r.stop, &yield); cerr != nil && cerr != Error(Usage_Error.Cancelled) {
 			if is_fatal_catchup_error(cerr) {
 				log.errorf("hrafnar: fatal during catch-up: %v", cerr)
 				sync.mutex_lock(&r.mu)
@@ -1260,9 +1563,24 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 				sync.atomic_store(&r.fatal, true)
 				return
 			}
-			log.warnf("hrafnar: catch-up failed (will retry): %v", cerr)
+			// Most failures here are transient (the node is still writing
+			// the block that was just read). One that repeats is not: the
+			// daemon would keep serving an ever-staler tip with nothing
+			// louder than a warning per cycle.
+			failures += 1
+			if failures >= CATCHUP_FAILURES_BEFORE_ERROR {
+				log.errorf(
+					"hrafnar: catch-up has failed %d times in a row (%v); the served index is NOT advancing. " +
+					"It stays consistent at its current tip; this needs attention.",
+					failures,
+					cerr,
+				)
+			} else {
+				log.warnf("hrafnar: catch-up failed (will retry): %v", cerr)
+			}
+		} else {
+			failures = 0
 		}
-		tip_watch_refresh(&watch, r.cfg)
 
 		// A changed on-disk state means a new index generation. Opening it
 		// here keeps that cost off the serve loop too; the swap itself is
@@ -1270,8 +1588,10 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 		refreshed := false
 		new_state := daemon_state_snapshot(r.cfg)
 		if new_state != state {
-			state = new_state
 			if new_idx, oerr := index_open(r.cfg); oerr == nil {
+				// Only now: a failed reopen must be retried next cycle,
+				// not forgotten until the next block happens to arrive.
+				state = new_state
 				// Hand the resolved-txid cache to the new generation before
 				// publishing it, so a new block does not reset every
 				// address query to cold.
@@ -1281,7 +1601,7 @@ catchup_runner_main :: proc(t: ^thread.Thread) {
 				}
 				tip := index_tip_height(new_idx)
 				runs := munin.db_run_count(new_idx.db_history)
-				index_slot_swap(r.slot, new_idx)
+				index_publish(r.slot, new_idx, r.mp)
 				refreshed = true
 				// RSS and run count on every refresh. index_open rebuilds
 				// the whole index — manifest, header chain, blk file list —

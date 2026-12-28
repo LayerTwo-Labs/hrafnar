@@ -48,6 +48,10 @@ Mempool :: struct {
 	// unconfirmed parents we have not fetched). Without this they are
 	// re-fetched every single cycle forever.
 	deferred:  map[[32]u8]u8, // txid -> failed attempts
+	// Bumped by index_publish under the write lock. A sync that prepared
+	// its batch against one index generation must not apply it after
+	// another has been published (see mempool_sync).
+	publishes: u64,
 	allocator: runtime.Allocator,
 	// Writers (mempool_sync) take it exclusively; each query request runs
 	// under a shared lock for its whole duration.
@@ -110,6 +114,10 @@ mempool_sync :: proc(
 	src: Mempool_Source,
 	max_new := 1000,
 	touched: ^map[[32]u8]struct {} = nil, // filled with scripthashes whose unconfirmed state changed
+	// mp.publishes as it was when the caller picked up idx (read under the
+	// mempool lock, before the index generation). The default skips the
+	// check, for callers with a single fixed index.
+	expect_publishes: u64 = max(u64),
 ) -> (
 	added: int,
 	removed: int,
@@ -170,35 +178,83 @@ mempool_sync :: proc(
 		return 0, removed, backlog, Usage_Error.Rpc_Unavailable
 	}
 
-	// --- phase 3 (locked, no I/O): ingest -------------------------------
+	// --- phase 3 (shared lock): resolve every input ---------------------
+	// This is the expensive part — a lookup on disk per input spending a
+	// confirmed output — and it used to run under the write lock, so a
+	// backfill of a thousand transactions stalled every query for as long
+	// as it took. Under the shared lock only other writers wait.
+	//
+	// Parents can be listed after their children, and can be in this same
+	// batch: prepared transactions resolve against each other through
+	// `batch`, and the list is passed over again while that makes progress.
+	prepared := make([dynamic]^Mempool_Tx, len(new_ids), context.temp_allocator)
+	batch := make(map[[32]u8]^Mempool_Tx, context.temp_allocator)
+	{
+		sync.rw_mutex_shared_lock(&mp.lock)
+		defer sync.rw_mutex_shared_unlock(&mp.lock)
+		for _ in 0 ..< MEMPOOL_PREPARE_PASSES {
+			progress := false
+			for id, i in new_ids {
+				if prepared[i] != nil || raws[i] == nil {
+					continue // done, or vanished between list and fetch
+				}
+				// Let a waiting writer in now and then: while one waits,
+				// new readers queue behind it, so holding the shared lock
+				// for the whole batch would stall queries after all. What
+				// is prepared stays valid across the gap — the only writer
+				// that can change it is a publish, which phase 4 detects.
+				if i & 63 == 63 {
+					sync.rw_mutex_shared_unlock(&mp.lock)
+					sync.rw_mutex_shared_lock(&mp.lock)
+				}
+				if mtx, ok := mempool_prepare(mp, idx, id, raws[i], &batch); ok {
+					prepared[i] = mtx
+					batch[id] = mtx
+					progress = true
+				}
+			}
+			if !progress {
+				break
+			}
+		}
+	}
+
+	// --- phase 4 (write lock, no I/O): apply ----------------------------
 	sync.rw_mutex_lock(&mp.lock)
 	defer sync.rw_mutex_unlock(&mp.lock)
 
-	// Two passes: parents can appear after children in the listing.
-	pending := make([dynamic]int, context.temp_allocator)
-	for id, i in new_ids {
-		if raws[i] == nil {
-			continue // vanished between list and fetch; next cycle
+	if expect_publishes != max(u64) && mp.publishes != expect_publishes {
+		// A new index generation was published while this batch was being
+		// prepared against the old one: some of these transactions may be
+		// confirmed in it. Drop the batch; the next cycle starts from the
+		// new generation.
+		for mtx in prepared {
+			if mtx != nil {mempool_tx_free(mp, mtx)}
 		}
-		if mempool_ingest(mp, idx, id, raws[i]) {
-			added += 1
-			delete_key(&mp.deferred, id)
-			mempool_mark_touched(mp, id, touched)
-		} else {
-			append(&pending, i)
-		}
+		return 0, removed, backlog + len(new_ids), nil
 	}
-	for i in pending {
-		if mempool_ingest(mp, idx, new_ids[i], raws[i]) {
-			added += 1
-			delete_key(&mp.deferred, new_ids[i])
-			mempool_mark_touched(mp, new_ids[i], touched)
-		} else {
-			mp.deferred[new_ids[i]] = min(mp.deferred[new_ids[i]] + 1, 255)
+	for id, i in new_ids {
+		mtx := prepared[i]
+		if mtx == nil {
+			if raws[i] != nil {
+				mp.deferred[id] = min(mp.deferred[id] + 1, 255)
+			}
+			continue
 		}
+		if id in mp.txs {
+			mempool_tx_free(mp, mtx)
+			continue
+		}
+		mempool_apply(mp, id, mtx)
+		added += 1
+		delete_key(&mp.deferred, id)
+		mempool_mark_touched(mp, id, touched)
 	}
 	return added, removed, backlog, nil
 }
+
+@(private = "file")
+MEMPOOL_PREPARE_PASSES :: 26 // one more than the longest unconfirmed chain a node relays
 
 @(private = "file")
 // mempool_retry_deferred clears the give-up list so unresolvable
@@ -208,6 +264,48 @@ mempool_retry_deferred :: proc(mp: ^Mempool) {
 	sync.rw_mutex_lock(&mp.lock)
 	defer sync.rw_mutex_unlock(&mp.lock)
 	clear(&mp.deferred)
+}
+
+// index_publish makes new_idx the served generation and, in the same
+// critical section, drops every mempool transaction that new_idx holds as
+// confirmed.
+//
+// The two have to move together. The index is swapped by the catch-up
+// thread and the mempool is pruned by its own sync a couple of seconds
+// later (or not at all while the node's RPC is down), and in between a
+// transaction that had just confirmed was in BOTH: its amount counted as
+// confirmed and unconfirmed, its txid twice in the history, its outputs
+// twice among the UTXOs — and the status hash pushed to subscribers for
+// the new block was computed over that. Query workers take the mempool
+// lock before they pick up the index generation, so under the write lock
+// here no request can see one change without the other.
+index_publish :: proc(slot: ^Index_Slot, new_idx: ^Index, mp: ^Mempool = nil) {
+	if mp == nil || new_idx == nil {
+		index_slot_swap(slot, new_idx)
+		return
+	}
+	// Decide what is confirmed without blocking readers: the lookups hit
+	// the new generation, which nobody else can see yet.
+	ids := make([dynamic][32]u8, context.temp_allocator)
+	sync.rw_mutex_shared_lock(&mp.lock)
+	for id in mp.txs {
+		append(&ids, id)
+	}
+	sync.rw_mutex_shared_unlock(&mp.lock)
+	confirmed := make([dynamic][32]u8, context.temp_allocator)
+	for id in ids {
+		if _, found, err := txloc_lookup(new_idx, id); err == nil && found {
+			append(&confirmed, id)
+		}
+	}
+
+	sync.rw_mutex_lock(&mp.lock)
+	for id in confirmed {
+		mempool_evict(mp, id)
+	}
+	mp.publishes += 1
+	index_slot_swap(slot, new_idx)
+	sync.rw_mutex_unlock(&mp.lock)
 }
 
 mempool_evict :: proc(mp: ^Mempool, txid: [32]u8, touched: ^map[[32]u8]struct {} = nil) {
@@ -244,11 +342,24 @@ mempool_evict :: proc(mp: ^Mempool, txid: [32]u8, touched: ^map[[32]u8]struct {}
 	mempool_tx_free(mp, tx)
 }
 
+// mempool_prepare builds the entry for one transaction without touching
+// the mempool's own maps: parse, and resolve every input against the batch
+// being prepared, the mempool, then the index. Caller holds the lock at
+// least shared. mempool_apply then links it in under the write lock.
 @(private = "file")
-mempool_ingest :: proc(mp: ^Mempool, idx: ^Index, txid: [32]u8, raw_tmp: []byte) -> bool {
+mempool_prepare :: proc(
+	mp: ^Mempool,
+	idx: ^Index,
+	txid: [32]u8,
+	raw_tmp: []byte,
+	batch: ^map[[32]u8]^Mempool_Tx,
+) -> (
+	out: ^Mempool_Tx,
+	ok: bool,
+) {
 	tx, consumed := tx_parse(raw_tmp, false)
 	if consumed == 0 || tx.txid != txid {
-		return false
+		return nil, false
 	}
 
 	mtx := new(Mempool_Tx, mp.allocator)
@@ -294,7 +405,7 @@ mempool_ingest :: proc(mp: ^Mempool, idx: ^Index, txid: [32]u8, raw_tmp: []byte)
 			inp, vin, iok := tx_input_iter_next(&iit)
 			if !iok {break}
 
-			sh, amount, resolved := mempool_resolve_output(mp, idx, inp.prev_txid, inp.vout)
+			sh, amount, resolved := mempool_resolve_output(mp, idx, inp.prev_txid, inp.vout, batch)
 			if !resolved {
 				commit = false
 				break
@@ -321,9 +432,19 @@ mempool_ingest :: proc(mp: ^Mempool, idx: ^Index, txid: [32]u8, raw_tmp: []byte)
 
 	if !commit {
 		mempool_tx_free(mp, mtx)
-		return false
+		return nil, false
 	}
+	if in_sum >= out_sum {
+		mtx.fee = in_sum - out_sum
+	}
+	mtx.vsize = tx.vsize
+	return mtx, true
+}
 
+// mempool_apply links a prepared transaction into the mempool. Caller
+// holds the write lock and has checked the txid is not already tracked.
+@(private = "file")
+mempool_apply :: proc(mp: ^Mempool, txid: [32]u8, mtx: ^Mempool_Tx) {
 	for &t in mtx.touches {
 		lst, lok := &mp.by_sh[t.sh]
 		if !lok {
@@ -332,15 +453,10 @@ mempool_ingest :: proc(mp: ^Mempool, idx: ^Index, txid: [32]u8, raw_tmp: []byte)
 		}
 		append(lst, t.entry)
 	}
-	if in_sum >= out_sum {
-		mtx.fee = in_sum - out_sum
-	}
-	mtx.vsize = tx.vsize
 	for &op in mtx.spends {
 		mp.spent[op] = txid
 	}
 	mp.txs[txid] = mtx
-	return true
 }
 
 Fee_Bin :: struct {
@@ -389,12 +505,17 @@ mempool_resolve_output :: proc(
 	idx: ^Index,
 	txid: [32]u8,
 	vout: u32,
+	batch: ^map[[32]u8]^Mempool_Tx = nil,
 ) -> (
 	sh: [32]u8,
 	amount: u64,
 	resolved: bool,
 ) {
-	if parent, has := mp.txs[txid]; has {
+	parent, has := mp.txs[txid]
+	if !has && batch != nil {
+		parent, has = batch[txid]
+	}
+	if has {
 		ptx, consumed := tx_parse(parent.raw, false)
 		if consumed == 0 {
 			return {}, 0, false
@@ -665,9 +786,14 @@ mempool_runner_main :: proc(t: ^thread.Thread) {
 	warned := time.Time{}
 	cycles := 0
 	for !sync.atomic_load(&r.stop) {
+		// Mempool lock first, then the index generation, like every reader:
+		// the counter and the generation then belong together.
+		sync.rw_mutex_shared_lock(&r.mp.lock)
 		idx := index_slot_get(r.slot)
+		publishes := r.mp.publishes
+		sync.rw_mutex_shared_unlock(&r.mp.lock)
 		local := make(map[[32]u8]struct {}, context.temp_allocator)
-		added, removed, backlog, err := mempool_sync(r.mp, idx, r.src, r.max_new, &local)
+		added, removed, backlog, err := mempool_sync(r.mp, idx, r.src, r.max_new, &local, publishes)
 		index_release(idx)
 
 		if err != nil {
@@ -684,7 +810,10 @@ mempool_runner_main :: proc(t: ^thread.Thread) {
 				backlog,
 			)
 		}
-		if err == nil && (added > 0 || removed > 0) {
+		// Not gated on err: evictions happen before the fetch, and when the
+		// fetch then failed, the addresses they touched were never told —
+		// a subscriber kept a status naming a transaction that was gone.
+		if len(local) > 0 {
 			sync.mutex_lock(&r.mu)
 			for sh in local {
 				r.touched[sh] = {}

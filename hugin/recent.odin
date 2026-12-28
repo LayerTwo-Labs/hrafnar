@@ -46,7 +46,28 @@ Recent_Tier :: struct {
 	allocator: runtime.Allocator,
 }
 
-recent_open :: proc(dir: string, allocator := context.allocator) -> (rt: ^Recent_Tier, err: Error) {
+// recent_open loads the tier from recent.log.
+//
+// read_only loads it for querying and leaves the file exactly as found: a
+// torn tail or duplicate record is skipped in memory, not repaired on disk,
+// and the log is not opened for append. Repair belongs to the writer. A
+// reader that truncated a "torn" tail could be looking at an append the
+// writer was halfway through — cutting a block out of the log after the
+// writer had moved on, and nothing would ever re-index it.
+//
+// skip_through (read-only opens): blocks at or below this height are left
+// out of the in-memory tier. A reader uses it to hide blocks a promotion
+// has already committed to the main body but not yet dropped from the log,
+// which would otherwise be seen twice.
+recent_open :: proc(
+	dir: string,
+	allocator := context.allocator,
+	read_only := false,
+	skip_through: i64 = -1,
+) -> (
+	rt: ^Recent_Tier,
+	err: Error,
+) {
 	rt = new(Recent_Tier, allocator)
 	rt.allocator = allocator
 	perr: runtime.Allocator_Error
@@ -66,10 +87,17 @@ recent_open :: proc(dir: string, allocator := context.allocator) -> (rt: ^Recent
 	}
 
 	path := fmt.tprintf("%s/%s", dir, RECENT_LOG_NAME)
-	if data, rerr := os.read_entire_file(path, context.temp_allocator); rerr == nil {
+	data, rerr := os.read_entire_file(path, context.temp_allocator)
+	if rerr != nil && os.exists(path) {
+		// A log that exists but cannot be read is not an empty tier:
+		// treating it as one drops every recent block from the answers.
+		log.errorf("hugin: cannot read %s: %v", path, rerr)
+		return rt, rerr
+	}
+	if rerr == nil {
 		kept := make([dynamic]byte, context.temp_allocator)
-		dups := recent_replay(rt, data, path, &kept) or_return
-		if dups > 0 {
+		dups := recent_replay(rt, data, path, &kept, !read_only, skip_through) or_return
+		if dups > 0 && !read_only {
 			log.warnf(
 				"hugin: recent.log: dropped %d duplicate records (crash-replay leftovers); rewriting the log",
 				dups,
@@ -78,6 +106,9 @@ recent_open :: proc(dir: string, allocator := context.allocator) -> (rt: ^Recent
 		}
 	}
 
+	if read_only {
+		return rt, nil
+	}
 	rt.log_f = os.open(
 		path,
 		{.Write, .Create, .Append},
@@ -109,6 +140,8 @@ recent_replay :: proc(
 	data: []byte,
 	path: string,
 	kept: ^[dynamic]byte = nil,
+	repair := true,
+	skip_through: i64 = -1,
 ) -> (
 	dups: int,
 	err: Error,
@@ -157,7 +190,9 @@ recent_replay :: proc(
 		payload := rec[48:48 + payload_len]
 		// resort=false: sorting after EVERY record makes replay O(n^2)
 		// over the tier — one sort after the loop suffices.
-		recent_apply_payload(rt, height, hash, payload, false) or_return
+		if i64(height) > skip_through {
+			recent_apply_payload(rt, height, hash, payload, false) or_return
+		}
 
 		pos += total
 		good += 1
@@ -165,7 +200,7 @@ recent_replay :: proc(
 	if good > 0 {
 		recent_resort(rt)
 	}
-	if pos < len(data) {
+	if pos < len(data) && repair {
 		log.warnf(
 			"hugin: recent.log torn at byte %d (%d good records), truncating",
 			pos,
@@ -514,6 +549,7 @@ recent_collect_below :: proc(
 	h_out: ^[dynamic]byte,
 	t_out: ^[dynamic]byte,
 	s_out: ^[dynamic]byte,
+	above: i64 = -1, // only blocks strictly above this height
 ) -> (
 	err: Error,
 ) {
@@ -534,7 +570,7 @@ recent_collect_below :: proc(
 			break
 		}
 		height := get_u32le(rec[4:])
-		if height <= cutoff {
+		if height <= cutoff && i64(height) > above {
 			payload := rec[48:48 + payload_len]
 			nh := int(get_u32le(payload[0:]))
 			nt := int(get_u32le(payload[4:]))
@@ -667,7 +703,7 @@ recent_write_log :: proc(dir: string, frames: []byte) -> (err: Error) {
 	f := os.open(tmp, {.Write, .Create, .Trunc}, os.Permissions_Read_All + {.Write_User}) or_return
 	werr := write_full(f, frames)
 	if werr == nil {
-		if serr := os.sync(f); serr != nil {werr = serr}
+		if serr := munin.file_sync_full(f); serr != nil {werr = serr}
 	}
 	cerr := os.close(f)
 	if werr != nil {

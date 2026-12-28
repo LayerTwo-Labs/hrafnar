@@ -58,6 +58,13 @@ test_config_file_sectionless :: proc(t: ^testing.T) {
 	testing.expect_value(t, fc.datadir, "/a")
 	testing.expect_value(t, fc.index_dir, "/b")
 	testing.expect_value(t, fc.workers, -1) // unset stays -1
+	testing.expect_value(t, fc.cache_mb, -1)
+
+	testing.expect_value(t, os.write_entire_file(path, "datadir = /a\nindex = /b\ncache_mb = 64\n"), nil)
+	fc2, err2 := hugin.config_file_load(path)
+	testing.expect_value(t, err2, nil)
+	defer hugin.config_file_destroy(&fc2)
+	testing.expect_value(t, fc2.cache_mb, 64)
 }
 
 @(test)
@@ -292,10 +299,15 @@ test_index_refuses_a_different_chain :: proc(t: ^testing.T) {
 
 	// ...must refuse an ecash config pointed at it.
 	{
-		ctx := context
-		ctx.logger = log.nil_logger() // the check logs at error level
-		context = ctx
-		err := hugin.chain_id_check(ecash)
+		// Assertions cannot fail while the logger is muted (the runner
+		// reports through it), so only the call runs muted.
+		err: hugin.Error
+		{
+			ctx := context
+			ctx.logger = log.nil_logger() // the check logs at error level
+			context = ctx
+			err = hugin.chain_id_check(ecash)
+		}
 		testing.expectf(
 			t,
 			err == hugin.Usage_Error.Bad_Config,
@@ -317,15 +329,20 @@ test_index_refuses_a_different_chain :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, hugin.chain_id_write(dir, hugin.config_magic(dry)), nil)
 	{
-		ctx := context
-		ctx.logger = log.nil_logger()
-		context = ctx
+		ecash_err, dry_err: hugin.Error
+		{
+			ctx := context
+			ctx.logger = log.nil_logger()
+			context = ctx
+			ecash_err = hugin.chain_id_check(ecash)
+			dry_err = hugin.chain_id_check(dry)
+		}
 		testing.expectf(
 			t,
-			hugin.chain_id_check(ecash) == hugin.Usage_Error.Bad_Config,
+			ecash_err == hugin.Usage_Error.Bad_Config,
 			"a drynet4 index must not be opened with a mainnet ecash config",
 		)
 		// Pinning the old magic keeps the old index usable.
-		testing.expect_value(t, hugin.chain_id_check(dry), nil)
+		testing.expect_value(t, dry_err, nil)
 	}
 }

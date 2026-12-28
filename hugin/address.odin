@@ -10,7 +10,10 @@ import "core:strings"
 // address_to_scripthash accepts an address or a 64-hex-char scripthash and
 // returns the scripthash to query.
 address_to_scripthash :: proc(addr: string, network: Network) -> (sh: [32]u8, err: Error) {
-	script_buf: [34]byte
+	// 42: a witness program may be up to 40 bytes (BIP-141), plus the
+	// version opcode and push length. 34 fit v0 and taproot only, and a
+	// valid long-program address indexed past the end of the buffer.
+	script_buf: [42]byte
 	script := address_to_script(addr, network, script_buf[:]) or_return
 	if script == nil {
 		// Raw scripthash form.
@@ -28,7 +31,7 @@ address_to_scripthash :: proc(addr: string, network: Network) -> (sh: [32]u8, er
 }
 
 // address_to_script decodes an address into its scriptPubKey, written into
-// buf (needs up to 34 bytes). Returns nil script with nil error when the
+// buf (needs up to 42 bytes). Returns nil script with nil error when the
 // input is not a recognizable address (caller may try raw-scripthash).
 address_to_script :: proc(
 	addr: string,

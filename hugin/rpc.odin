@@ -19,12 +19,22 @@ import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 Rpc_Client :: struct {
 	endpoint:    net.Endpoint,
 	auth:        string, // "Basic <b64>", owned; refreshed from the cookie on 401
 	cookie_path: string, // owned; empty when user/pass auth is fixed
+	// Guards `auth`. The client is shared by the query workers and the
+	// mempool thread; a 401 on one made it free and replace the header
+	// while another was formatting a request from it.
+	auth_mu:     sync.Mutex,
+	// The last /fee-estimates answer. Building it takes eleven round trips
+	// to the node, and estimates only move when a block arrives.
+	fee_mu:      sync.Mutex,
+	fee_cache:   string, // owned
+	fee_at:      time.Time,
 	configured:  bool,
 	allocator:   runtime.Allocator,
 }
@@ -110,6 +120,7 @@ rpc_init :: proc(rc: ^Rpc_Client, cfg: Config, allocator := context.allocator) -
 rpc_destroy :: proc(rc: ^Rpc_Client) {
 	delete(rc.auth, rc.allocator)
 	delete(rc.cookie_path, rc.allocator)
+	delete(rc.fee_cache, rc.allocator)
 	rc^ = {}
 }
 
@@ -132,9 +143,22 @@ rpc_load_cookie :: proc(rc: ^Rpc_Client) -> (err: Error) {
 		)
 		return rerr
 	}
-	delete(rc.auth, rc.allocator)
-	rc.auth = basic_auth_header(strings.trim_space(string(data)), rc.allocator)
+	fresh := basic_auth_header(strings.trim_space(string(data)), rc.allocator)
+	sync.mutex_lock(&rc.auth_mu)
+	old := rc.auth
+	rc.auth = fresh
+	sync.mutex_unlock(&rc.auth_mu)
+	delete(old, rc.allocator)
 	return nil
+}
+
+// rpc_auth_copy returns the current header, copied (temp-allocated) while
+// the lock is held, so a concurrent reload cannot free it under the caller.
+@(private = "file")
+rpc_auth_copy :: proc(rc: ^Rpc_Client) -> string {
+	sync.mutex_lock(&rc.auth_mu)
+	defer sync.mutex_unlock(&rc.auth_mu)
+	return strings.clone(rc.auth, context.temp_allocator)
 }
 
 @(private = "file")
@@ -279,7 +303,7 @@ rpc_http_post :: proc(rc: ^Rpc_Client, body: string) -> (status: int, resp: []by
 		"Connection: close\r\n" +
 		"\r\n%s",
 		net.endpoint_to_string_allocator(rc.endpoint, context.temp_allocator),
-		rc.auth,
+		rpc_auth_copy(rc),
 		len(body),
 		body,
 	)

@@ -4,6 +4,7 @@ package hugin_tests
 // Synthetic chains only — no Bitcoin data directory required.
 
 import "core:fmt"
+import "core:log"
 import "core:math/rand"
 import "core:os"
 import "core:testing"
@@ -82,6 +83,65 @@ test_work_from_bits_known :: proc(t: ^testing.T) {
 	// Malformed: zero mantissa, negative flag.
 	testing.expect_value(t, hugin.work_from_bits(0x1d000000), u128(0))
 	testing.expect_value(t, hugin.work_from_bits(0x1d800000 | 0x00800000), u128(0))
+}
+
+// eCash mainnet switches to ASERT (aserti3-2d) at height 987840: nBits then
+// changes on every block instead of every 288. Selection must therefore sum
+// each header's own work, never infer it from height or a retarget period.
+// Expected values are floor(2^256 / (target + 1)), computed independently
+// with arbitrary-precision integers; the first is the fork block's nBits.
+@(test)
+test_chain_selection_with_per_block_difficulty :: proc(t: ^testing.T) {
+	cases := []struct {
+		bits: u32,
+		want: u128,
+	} {
+		{0x1901a6e1, 0x9af9ce865c276f38},
+		{0x1901a7c4, 0x9aa6ca51c31e06a9},
+		{0x1901a53b, 0x9b9510cf6e2df98e},
+		{0x190199d2, 0x9fe9fb082f1f82e9},
+		{0x1900d3f1, 0x13537b09e9c20c85b},
+	}
+	for c in cases {
+		got := hugin.work_from_bits(c.bits)
+		testing.expectf(t, got == c.want, "bits %08x: work %v, want %v", c.bits, got, c.want)
+	}
+
+	dag: hugin.Header_Dag
+	hugin.header_dag_init(&dag)
+	defer hugin.header_dag_destroy(&dag)
+
+	add :: proc(dag: ^hugin.Header_Dag, prev: [32]u8, bits, nonce: u32) -> [32]u8 {
+		b := make_block(prev, bits, nonce, 1)
+		defer delete(b.bytes)
+		e := hugin.Header_Entry {
+			hash = b.hash,
+			prev = prev,
+		}
+		copy(e.raw[:], b.bytes[:80])
+		hugin.header_dag_add(dag, e)
+		return b.hash
+	}
+
+	root := add(&dag, {}, 0x1901a6e1, 1)
+	// Longer branch, difficulty drifting block to block.
+	long := root
+	for bits, i in ([]u32{0x1901a6e1, 0x1901a7c4, 0x1901a7c4}) {
+		long = add(&dag, long, bits, u32(10 + i))
+	}
+	// Shorter branch at about twice the difficulty: more total work.
+	short := root
+	for bits, i in ([]u32{0x1900d3f1, 0x1900d3f1}) {
+		short = add(&dag, short, bits, u32(20 + i))
+	}
+
+	chain, err := hugin.header_dag_select_chain(&dag)
+	defer delete(chain)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, len(chain), 3)
+	if len(chain) == 3 {
+		testing.expect_value(t, dag.entries[chain[2]].hash, short)
+	}
 }
 
 @(test)
@@ -308,4 +368,96 @@ test_checkpoint_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, os.write_entire_file(path, data), nil)
 	_, _, cerr := hugin.checkpoint_read(dir)
 	testing.expect_value(t, cerr, hugin.Error(hugin.Corruption.Bad_Checksum))
+}
+
+// Zeros inside a blk file are usually its preallocated tail, but a node
+// that died mid-write can leave a hole with later blocks after it. Those
+// blocks must be found: stopping at the first zero dropped them silently
+// and the index simply never reached the chain's tip. Zeros followed by
+// something that is not a frame still end the file quietly, as before.
+@(test)
+test_blk_records_resume_after_zero_gap :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "hugin_test_*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {os.remove_all(dir); delete(dir)}
+
+	genesis := make_block({}, 0x207fffff, 1, 1)
+	b1 := make_block(genesis.hash, 0x207fffff, 2, 1)
+	b2 := make_block(b1.hash, 0x207fffff, 3, 1)
+	defer {delete(genesis.bytes); delete(b1.bytes); delete(b2.bytes)}
+
+	frame :: proc(buf: ^[dynamic]byte, blk: Synth_Block) {
+		append(buf, MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3])
+		n := u32(len(blk.bytes))
+		append(buf, byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24))
+		append(buf, ..blk.bytes)
+	}
+	count :: proc(t: ^testing.T, dir: string) -> (n: int, err: hugin.Error) {
+		files, eerr := hugin.blkfile_enumerate(dir)
+		testing.expect_value(t, eerr, nil)
+		defer hugin.blkfiles_destroy(files)
+		for &f in files {
+			testing.expect_value(t, hugin.blkfile_map(&f), nil)
+			it: hugin.Blk_Record_Iter
+			hugin.blk_record_iter_init(&it, &f, MAGIC)
+			for {
+				_, ok := hugin.blk_record_iter_next(&it)
+				if !ok {break}
+				n += 1
+			}
+			if it.err != nil {err = it.err}
+		}
+		return
+	}
+
+	path := fmt.aprintf("%s/blk00000.dat", dir)
+	defer delete(path)
+	buf := make([dynamic]byte)
+	defer delete(buf)
+
+	// Odd-sized hole (not a multiple of 8), then two more blocks, then the tail.
+	frame(&buf, genesis)
+	for _ in 0 ..< 4099 {append(&buf, 0)}
+	frame(&buf, b1)
+	frame(&buf, b2)
+	for _ in 0 ..< 1000 {append(&buf, 0)}
+	testing.expect_value(t, os.write_entire_file(path, buf[:]), nil)
+	n, err := count(t, dir)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, n, 3)
+
+	// Zeros followed by junk: end of data, not an error.
+	clear(&buf)
+	frame(&buf, genesis)
+	for _ in 0 ..< 64 {append(&buf, 0)}
+	for i in 0 ..< 200 {append(&buf, byte(i | 1))}
+	testing.expect_value(t, os.write_entire_file(path, buf[:]), nil)
+	n, err = count(t, dir)
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, n, 1)
+}
+
+// The index stores a blk file's number in 16 bits; a number past that must
+// be refused, not wrapped onto another file.
+@(test)
+test_blk_file_number_beyond_format_is_refused :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "hugin_test_*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {os.remove_all(dir); delete(dir)}
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/blk65535.dat", dir), []byte{0}), nil)
+	files, eerr := hugin.blkfile_enumerate(dir)
+	testing.expect_value(t, eerr, nil)
+	hugin.blkfiles_destroy(files)
+
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/blk65536.dat", dir), []byte{0}), nil)
+	got: hugin.Error
+	{
+		ctx := context
+		ctx.logger = log.nil_logger()
+		context = ctx
+		files2, eerr2 := hugin.blkfile_enumerate(dir)
+		got = eerr2
+		if eerr2 == nil {hugin.blkfiles_destroy(files2)}
+	}
+	testing.expect_value(t, got, hugin.Error(hugin.Usage_Error.Bad_Config))
 }

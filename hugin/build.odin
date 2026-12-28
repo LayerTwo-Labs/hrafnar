@@ -37,6 +37,8 @@ Build :: struct {
 	db_spends:       ^munin.Db,
 	first_err:       Error, // first task error, under err_mu
 	err_mu:          sync.Mutex,
+	p1_scatter_budget: int, // per worker, per keyspace (see p1_plan)
+	failed:          bool, // atomic: some task has failed; the rest should not start
 	files_done:      int, // atomic progress counters
 	txs_done:        u64,
 	p2_done:         int,
@@ -101,6 +103,15 @@ build_set_err :: proc(b: ^Build, err: Error) {
 		b.first_err = err
 	}
 	sync.mutex_unlock(&b.err_mu)
+	sync.atomic_store(&b.failed, true)
+}
+
+// build_should_stop: the operator asked to stop, or another task already
+// failed. Queued tasks check it before starting — after a failure the
+// build is lost anyway, and it used to grind through every remaining
+// bucket (tens of minutes on a real chain) before saying so.
+build_should_stop :: proc(b: ^Build) -> bool {
+	return stop_was_requested() || sync.atomic_load(&b.failed)
 }
 
 // build_index runs the full bulk build. max_height truncates the chain for
@@ -138,18 +149,9 @@ workers_for_memory :: proc(
 		return max(want, 1)
 	}
 
-	budget_mb := int(cfg.memory_budget)
-	source := "memory_budget"
+	budget_mb, source := memory_usable_mb(cfg)
 	if budget_mb <= 0 {
-		avail := mem_available_mb()
-		if avail <= 0 {
-			return want // unknown (not Linux): keep the core count
-		}
-		// Leave a third for the page cache, the node, and everything else.
-		// MemAvailable is what is free *now*; consuming all of it is how
-		// the OOM killer gets involved.
-		budget_mb = avail * 2 / 3
-		source = "available memory"
+		return want // unknown (not Linux): keep the core count
 	}
 	budget := budget_mb * 1024 * 1024
 
@@ -185,6 +187,74 @@ workers_for_memory :: proc(
 		per / (1024 * 1024),
 	)
 	return fits
+}
+
+// memory_usable_mb is what a build phase may plan to use: the configured
+// memory_budget, else two thirds of what is available now. 0 = unknown.
+@(private = "file")
+memory_usable_mb :: proc(cfg: Config) -> (mb: int, source: string) {
+	if cfg.memory_budget > 0 {
+		return int(cfg.memory_budget), "memory_budget"
+	}
+	avail := mem_available_mb()
+	if avail <= 0 {
+		return 0, ""
+	}
+	// Leave a third for the page cache, the node, and everything else.
+	// MemAvailable is what is free *now*; consuming all of it is how
+	// the OOM killer gets involved.
+	return avail * 2 / 3, "available memory"
+}
+
+P1_SCATTER_BUDGET_MAX :: 64 << 20 // rows a worker buffers per keyspace before spilling everything
+P1_SCATTER_BUDGET_MIN :: 8 << 20
+P1_WORKER_FIXED :: 48 << 20 // block scratch, bucket tables, allocator slack
+P1_SCATTERS :: 3 // txloc, funding, spends
+
+// p1_plan sizes phase 1 to the memory there is.
+//
+// Phases 2 and 3 were budgeted; phase 1 was not, and it is not small: each
+// worker buffers rows for three keyspaces, and a growing buffer holds up
+// to twice what is in it. At the default that is ~430 MB a worker — 27 GB
+// on 64 cores, whatever memory_budget said.
+//
+// Workers are what make the phase fast and buffers only save write calls,
+// so the buffers give way first; workers are cut only when even the
+// smallest buffers do not fit. Never fewer than one, and an unknown budget
+// changes nothing — an estimate must not be able to stop or cripple a build.
+@(private = "file")
+p1_plan :: proc(cfg: Config, want: int) -> (workers: int, scatter_budget: int) {
+	workers = max(want, 1)
+	scatter_budget = P1_SCATTER_BUDGET_MAX
+	usable_mb, source := memory_usable_mb(cfg)
+	if usable_mb <= 0 {
+		return
+	}
+	usable := usable_mb << 20
+	per_worker :: proc(budget: int) -> int {
+		return P1_WORKER_FIXED + P1_SCATTERS * 2 * budget
+	}
+	if usable >= workers * per_worker(P1_SCATTER_BUDGET_MAX) {
+		return
+	}
+	scatter_budget = (usable / workers - P1_WORKER_FIXED) / (P1_SCATTERS * 2)
+	if scatter_budget < P1_SCATTER_BUDGET_MIN {
+		scatter_budget = P1_SCATTER_BUDGET_MIN
+		workers = clamp(usable / per_worker(scatter_budget), 1, workers)
+	}
+	log.infof(
+		"hugin: phase 1: %d workers (of %d) with %d MB row buffers each — %d MB usable (%s)",
+		workers,
+		max(want, 1),
+		P1_SCATTERS * scatter_budget >> 20,
+		usable_mb,
+		source,
+	)
+	return
+}
+
+p1_plan_for_test :: proc(cfg: Config, want: int) -> (workers: int, scatter_budget: int) {
+	return p1_plan(cfg, want)
 }
 
 // Exposed for tests: this arithmetic is the whole point, and it is not
@@ -243,6 +313,21 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 	defer build_teardown(&b)
 
 	ensure_dir(cfg.index_dir) or_return
+	// Refuse an existing index BEFORE writing anything. The build used to
+	// rewrite FORMAT, CHAIN and headers.dat first and only then fail with
+	// Exist at db_create — by which point the guard files described the
+	// NEW config while the data was still the old index. A compact config
+	// then opened an exact index without complaint and misread every row.
+	for name in ([]string{CHECKPOINT_NAME, "history/MANIFEST", "txloc/MANIFEST", "spends/MANIFEST"}) {
+		if _, serr := os.stat(fmt.tprintf("%s/%s", cfg.index_dir, name), context.temp_allocator); serr == nil {
+			log.errorf(
+				"hugin: an index already exists at %s (found %s). Refusing to build over it; delete the directory to rebuild, or use `catchup` to bring it up to date.",
+				cfg.index_dir,
+				name,
+			)
+			return Usage_Error.Bad_Config
+		}
+	}
 	format_write(cfg.index_dir, cfg.compact) or_return
 	chain_id_write(cfg.index_dir, config_magic(cfg)) or_return
 
@@ -288,32 +373,50 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 		header_dag_init(&dag, allocator)
 		defer header_dag_destroy(&dag)
 
-		last_report := time.now()
+		// One task per file: the scan touches a page per block across the
+		// whole datadir, which on one thread was a minute or more of
+		// waiting on the disk before any real work began. The headers are
+		// then added to the DAG in file order, exactly as the serial scan
+		// did, so chain selection sees the same input.
+		p0_workers := cfg.workers
+		if p0_workers <= 0 {
+			p0_workers = os.get_processor_core_count()
+		}
+		p0_tasks := make([]P0_Task, len(b.files), allocator)
+		defer {
+			for &t in p0_tasks {delete(t.entries)}
+			delete(p0_tasks, allocator)
+		}
+		p0_done: int
+		pool0: thread.Pool
+		thread.pool_init(&pool0, allocator, max(p0_workers, 1))
+		for t in pool0.threads {
+			t.init_context = context
+		}
+		thread.pool_start(&pool0)
 		for &f, fi in b.files {
-			if stop_was_requested() {
-				return Usage_Error.Cancelled
+			p0_tasks[fi] = P0_Task {
+				f       = &f,
+				magic   = config_magic(cfg),
+				entries = make([dynamic]Header_Entry, allocator),
+				done    = &p0_done,
+				total   = len(b.files),
 			}
-			it: Blk_Record_Iter
-			blk_record_iter_init(&it, &f, config_magic(cfg))
-			for {
-				rec, ok := blk_record_iter_next(&it)
-				if !ok {break}
-				e := header_entry_from_record(&f, rec) or_return
+			thread.pool_add_task(&pool0, allocator, p0_task_proc, &p0_tasks[fi], fi)
+		}
+		thread.pool_finish(&pool0)
+		thread.pool_destroy(&pool0)
+		for &t in p0_tasks {
+			if t.err != nil {
+				return t.err // the first failing file, in file order
+			}
+		}
+		for &t in p0_tasks {
+			for &e in t.entries {
 				header_dag_add(&dag, e)
 			}
-			if it.err != nil {
-				log.errorf("hugin: bad framing in %s: %v", f.path, it.err)
-				return it.err
-			}
-			if time.duration_seconds(time.since(last_report)) >= 5 {
-				last_report = time.now()
-				log.infof(
-					"hugin: phase 0: scanning headers, %d/%d files, %d blocks seen",
-					fi + 1,
-					len(b.files),
-					len(dag.entries),
-				)
-			}
+			delete(t.entries)
+			t.entries = nil
 		}
 
 		chain_idx := header_dag_select_chain(&dag, allocator) or_return
@@ -372,16 +475,28 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 	if cfg.work_dir != "" {
 		work = cfg.work_dir
 	}
+	// Spill files stay open between appends when descriptors allow: half
+	// the limit, the rest being for blk files, run files and the unknown.
+	// Capped: an "unlimited" answer is not a promise (macOS enforces a
+	// separate per-process maximum).
+	scatter_set_fd_budget(int(min(raise_open_file_limit() / 2, 32768)))
 	scatter_init(&b.sc_history, fmt.tprintf("%s/history", work), b.n_buckets, allocator) or_return
 	scatter_init(&b.sc_txloc, fmt.tprintf("%s/txloc", work), b.n_buckets, allocator) or_return
 	scatter_init(&b.sc_joinf, fmt.tprintf("%s/joinf", work), b.n_buckets, allocator) or_return
 	scatter_init(&b.sc_joins, fmt.tprintf("%s/joins", work), b.n_buckets, allocator) or_return
 
+	// The filter indexes the part of the key every lookup knows: the
+	// scripthash or txid. A compact index keeps only 8 bytes of it, and its
+	// keys are shorter than 32 bytes altogether — at 32 the filter hashed
+	// whole keys, one entry per row, and could answer no scan at all.
+	// (Recorded in each database's manifest; an index built before this
+	// keeps the filter it has, and scans on it simply are not narrowed.)
+	filter_prefix := 8 if cfg.compact else 32
 	b.db_history = munin.db_create(
 		fmt.tprintf("%s/history", cfg.index_dir),
 		munin.Config {
 			bucket_bits       = cfg.bucket_bits,
-			filter_prefix_len = 32,
+			filter_prefix_len = filter_prefix,
 		},
 		allocator,
 	) or_return
@@ -389,7 +504,7 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 		fmt.tprintf("%s/txloc", cfg.index_dir),
 		munin.Config {
 			bucket_bits       = cfg.bucket_bits,
-			filter_prefix_len = 32,
+			filter_prefix_len = filter_prefix,
 		},
 		allocator,
 	) or_return
@@ -397,7 +512,7 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 		fmt.tprintf("%s/spends", cfg.index_dir),
 		munin.Config {
 			bucket_bits       = cfg.bucket_bits,
-			filter_prefix_len = 32,
+			filter_prefix_len = filter_prefix,
 		},
 		allocator,
 	) or_return
@@ -416,8 +531,10 @@ build_index :: proc(cfg: Config, max_height: int = -1, allocator := context.allo
 	// --- phase 1: parse and scatter --------------------------------------
 	build_status_set("phase 1: parsing and scattering blocks")
 	phase1_start := time.now()
+	workers1: int
+	workers1, b.p1_scatter_budget = p1_plan(cfg, workers)
 	pool1: thread.Pool
-	thread.pool_init(&pool1, allocator, workers)
+	thread.pool_init(&pool1, allocator, workers1)
 	// Worker threads must inherit the logger; they do not inherit the
 	// context on their own.
 	for t in pool1.threads {
@@ -605,14 +722,62 @@ P1_Task :: struct {
 
 @(private = "file")
 p1_task_proc :: proc(task: thread.Task) {
+	// Pool threads own a temp arena that nothing else resets; without
+	// this every tprintf and stat in a task stayed allocated until the
+	// process exited — gigabytes over a full build.
+	defer free_all(context.temp_allocator)
 	t := cast(^P1_Task)task.data
-	if stop_was_requested() {
+	if build_should_stop(t.b) {
+		// Not recorded through build_set_err when another task failed
+		// first: that task's error is the one to report.
 		t.err = Usage_Error.Cancelled
-		build_set_err(t.b, t.err)
+		if stop_was_requested() {
+			build_set_err(t.b, t.err)
+		}
 		return
 	}
 	t.err = p1_run(t.b, t.file_index)
 	build_set_err(t.b, t.err)
+}
+
+@(private = "file")
+P0_Task :: struct {
+	f:       ^Blk_File,
+	magic:   [4]u8,
+	entries: [dynamic]Header_Entry,
+	err:     Error,
+	done:    ^int, // atomic, shared: files finished
+	total:   int,
+}
+
+@(private = "file")
+p0_task_proc :: proc(task: thread.Task) {
+	defer free_all(context.temp_allocator)
+	t := cast(^P0_Task)task.data
+	if stop_was_requested() {
+		t.err = Usage_Error.Cancelled
+		return
+	}
+	it: Blk_Record_Iter
+	blk_record_iter_init(&it, t.f, t.magic)
+	for {
+		rec, ok := blk_record_iter_next(&it)
+		if !ok {break}
+		e, herr := header_entry_from_record(t.f, rec)
+		if herr != nil {
+			t.err = herr
+			return
+		}
+		append(&t.entries, e)
+	}
+	if it.err != nil {
+		log.errorf("hugin: bad framing in %s: %v", t.f.path, it.err)
+		t.err = it.err
+		return
+	}
+	if done := sync.atomic_add(t.done, 1) + 1; done % 500 == 0 {
+		log.infof("hugin: phase 0: scanning headers, %d/%d files", done, t.total)
+	}
 }
 
 @(private = "file")
@@ -624,9 +789,9 @@ p1_run :: proc(b: ^Build, file_index: int) -> (err: Error) {
 	}
 
 	ws_txloc, ws_joinf, ws_joins: Worker_Scatter
-	worker_scatter_init(&ws_txloc, &b.sc_txloc, TXLOC_ROW_SIZE)
-	worker_scatter_init(&ws_joinf, &b.sc_joinf, JOINF_ROW_SIZE)
-	worker_scatter_init(&ws_joins, &b.sc_joins, JOINS_ROW_SIZE)
+	worker_scatter_init(&ws_txloc, &b.sc_txloc, TXLOC_ROW_SIZE, budget = b.p1_scatter_budget)
+	worker_scatter_init(&ws_joinf, &b.sc_joinf, JOINF_ROW_SIZE, budget = b.p1_scatter_budget)
+	worker_scatter_init(&ws_joins, &b.sc_joins, JOINS_ROW_SIZE, budget = b.p1_scatter_budget)
 	defer {
 		worker_scatter_destroy(&ws_txloc)
 		worker_scatter_destroy(&ws_joinf)
@@ -655,6 +820,7 @@ p1_run :: proc(b: ^Build, file_index: int) -> (err: Error) {
 
 		it: Tx_Iter
 		tx_iter_init(&it, block) or_return
+		it.verify_merkle = true
 		for {
 			tx, ok := tx_iter_next(&it)
 			if !ok {break}
@@ -698,7 +864,7 @@ p1_run :: proc(b: ^Build, file_index: int) -> (err: Error) {
 			}
 		}
 		if it.err != nil {
-			log.errorf("hugin: bad transaction data at height %d in %s", height, f.path)
+			log.errorf("hugin: bad transaction data at height %d in %s: %v", height, f.path, it.err)
 			return it.err
 		}
 	}
@@ -733,10 +899,18 @@ P2_Task :: struct {
 
 @(private = "file")
 p2_task_proc :: proc(task: thread.Task) {
+	// Pool threads own a temp arena that nothing else resets; without
+	// this every tprintf and stat in a task stayed allocated until the
+	// process exited — gigabytes over a full build.
+	defer free_all(context.temp_allocator)
 	t := cast(^P2_Task)task.data
-	if stop_was_requested() {
+	if build_should_stop(t.b) {
+		// Not recorded through build_set_err when another task failed
+		// first: that task's error is the one to report.
 		t.err = Usage_Error.Cancelled
-		build_set_err(t.b, t.err)
+		if stop_was_requested() {
+			build_set_err(t.b, t.err)
+		}
 		return
 	}
 	ws: Worker_Scatter
@@ -777,10 +951,18 @@ P3_Task :: struct {
 
 @(private = "file")
 p3_task_proc :: proc(task: thread.Task) {
+	// Pool threads own a temp arena that nothing else resets; without
+	// this every tprintf and stat in a task stayed allocated until the
+	// process exited — gigabytes over a full build.
+	defer free_all(context.temp_allocator)
 	t := cast(^P3_Task)task.data
-	if stop_was_requested() {
+	if build_should_stop(t.b) {
+		// Not recorded through build_set_err when another task failed
+		// first: that task's error is the one to report.
 		t.err = Usage_Error.Cancelled
-		build_set_err(t.b, t.err)
+		if stop_was_requested() {
+			build_set_err(t.b, t.err)
+		}
 		return
 	}
 	t.err = p3_run(t.b, t.bucket, t.keyspace)
@@ -847,7 +1029,10 @@ compact_ingest :: proc(db: ^munin.Db, bucket: u32, data: []byte, ks: Compact_Key
 			munin.ingest_abort(ing)
 			return Corruption.Bad_Record
 		}
-		munin.ingest_add(ing, row[:ckey], row[ckey:]) or_return
+		if aerr := munin.ingest_add(ing, row[:ckey], row[ckey:]); aerr != nil {
+			munin.ingest_abort(ing) // or the half-written run and its handle stay behind
+			return aerr
+		}
 	}
 	if _, ferr := munin.ingest_finish(ing); ferr != nil {
 		return ferr
@@ -918,8 +1103,23 @@ p3_run :: proc(b: ^Build, bucket: int, keyspace: P3_Keyspace) -> (err: Error) {
 				// the radix sort is stable only over the key, so compare
 				// heights explicitly.
 				if keyspace == .Txloc {
-					h_this := txloc_value_decode(value).height
-					h_next := txloc_value_decode(next[key_len:key_len + 14]).height
+					v_this := txloc_value_decode(value)
+					v_next := txloc_value_decode(next[key_len:key_len + 14])
+					h_this := v_this.height
+					h_next := v_next.height
+					// A txid can repeat across blocks (a duplicated
+					// coinbase) but never within one. Same height means
+					// the same row was fed twice — keeping one and
+					// carrying on would hide that.
+					if h_this == h_next {
+						log.errorf(
+							"hugin: transaction %02x%02x%02x%02x... appears twice at height %d",
+							key[31], key[30], key[29], key[28],
+							h_this,
+						)
+						munin.ingest_abort(ing)
+						return Corruption.Bad_Record
+					}
 					if h_this <= h_next {
 						continue // later height wins
 					}
@@ -939,7 +1139,10 @@ p3_run :: proc(b: ^Build, bucket: int, keyspace: P3_Keyspace) -> (err: Error) {
 				return Corruption.Bad_Record
 			}
 		}
-		munin.ingest_add(ing, key, value) or_return
+		if aerr := munin.ingest_add(ing, key, value); aerr != nil {
+			munin.ingest_abort(ing)
+			return aerr
+		}
 		added += 1
 	}
 	_, ferr := munin.ingest_finish(ing)

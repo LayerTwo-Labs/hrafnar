@@ -52,6 +52,66 @@ Tx_Iter :: struct {
 	count:     int,
 	err:       Error,
 	skip_txid: bool, // zero value computes txids; set to walk hash-free
+	// Set before the first tx_iter_next to check the transactions against
+	// the header's merkle root as they are walked. Indexing paths set it:
+	// the header is what chain selection trusted, and nothing else ties
+	// the bytes that follow it to that header. Requires txids.
+	verify_merkle: bool,
+	merkle:        Merkle_Acc,
+}
+
+// Merkle_Acc folds txids into a merkle root one at a time, in O(log n)
+// space, with Bitcoin's duplicate-the-last-node rule.
+Merkle_Acc :: struct {
+	levels: [32][32]u8, // levels[i]: a pending left node covering 2^i leaves
+	have:   [32]bool,
+	count:  int,
+}
+
+merkle_acc_push :: proc(acc: ^Merkle_Acc, leaf: [32]u8) {
+	h := leaf
+	lvl := 0
+	pair: [64]byte
+	for lvl < len(acc.have) - 1 && acc.have[lvl] {
+		copy(pair[:32], acc.levels[lvl][:])
+		copy(pair[32:], h[:])
+		h = sha256d(pair[:])
+		acc.have[lvl] = false
+		lvl += 1
+	}
+	acc.levels[lvl] = h
+	acc.have[lvl] = true
+	acc.count += 1
+}
+
+// merkle_acc_root finishes the fold. Zero leaves give the zero hash.
+merkle_acc_root :: proc(acc: ^Merkle_Acc) -> (root: [32]u8) {
+	carry: [32]u8
+	carry_level := -1
+	pair: [64]byte
+	for lvl in 0 ..< len(acc.have) {
+		if !acc.have[lvl] {
+			continue
+		}
+		if carry_level < 0 {
+			carry = acc.levels[lvl]
+			carry_level = lvl
+			continue
+		}
+		// An odd node out is paired with itself until it reaches the
+		// level of the next pending left node.
+		for carry_level < lvl {
+			copy(pair[:32], carry[:])
+			copy(pair[32:], carry[:])
+			carry = sha256d(pair[:])
+			carry_level += 1
+		}
+		copy(pair[:32], acc.levels[lvl][:])
+		copy(pair[32:], carry[:])
+		carry = sha256d(pair[:])
+		carry_level = lvl + 1
+	}
+	return carry
 }
 
 tx_iter_init :: proc(it: ^Tx_Iter, block: []byte) -> Error {
@@ -62,11 +122,19 @@ tx_iter_init :: proc(it: ^Tx_Iter, block: []byte) -> Error {
 	if n == 0 {
 		return Corruption.Bad_Transaction
 	}
+	// Every block has a coinbase, and no transaction is smaller than 60
+	// bytes. An unchecked count let a block claiming zero transactions
+	// (or 2^64-1, which went negative below) walk as empty with no error,
+	// whatever bytes followed.
+	if count == 0 || count > u64(len(block) - 80) / 60 {
+		return Corruption.Bad_Transaction
+	}
 	it.block = block
 	it.pos = 80 + n
 	it.index = 0
 	it.count = int(count)
 	it.err = nil
+	it.merkle = {}
 	return nil
 }
 
@@ -92,6 +160,21 @@ tx_iter_next :: proc(it: ^Tx_Iter) -> (tx: Tx, ok: bool) {
 		// Trailing bytes after the last tx: framing disagrees with content.
 		it.err = Corruption.Bad_Transaction
 		return {}, false
+	}
+	if it.verify_merkle {
+		merkle_acc_push(&it.merkle, tx.txid)
+		if it.index == it.count {
+			root := merkle_acc_root(&it.merkle)
+			want: [32]u8
+			copy(want[:], data[36:68])
+			if root != want {
+				// The transactions parse but are not the ones the header
+				// commits to: bit rot, a wrong de-obfuscation key, or a
+				// block the node was still writing.
+				it.err = Corruption.Bad_Merkle_Root
+				return {}, false
+			}
+		}
 	}
 	return tx, true
 }

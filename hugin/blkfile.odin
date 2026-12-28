@@ -14,6 +14,7 @@ package hugin
 import "base:intrinsics"
 import "core:c"
 import "core:fmt"
+import "core:log"
 import "core:simd"
 import "core:os"
 import "core:slice"
@@ -83,6 +84,12 @@ blkfile_enumerate :: proc(
 		num, ok := strconv.parse_uint(num_str, 10)
 		if !ok {
 			continue
+		}
+		if num > uint(max(u16)) {
+			// Row formats store the file number in 16 bits. Wrapping it
+			// would point every transaction in the file at another file.
+			log.errorf("hugin: %s: file number exceeds what the index format can address (65535)", name)
+			return nil, Usage_Error.Bad_Config
 		}
 		path, perr := strings.concatenate({dir, "/", name}, allocator)
 		if perr != nil {
@@ -244,6 +251,20 @@ blk_record_iter_init :: proc(it: ^Blk_Record_Iter, f: ^Blk_File, magic: [4]u8) {
 // on error; check it.err afterwards. A truncated final record is treated as
 // end of data (the live tail may be mid-write under an active Core), never
 // an error.
+@(private = "file")
+blk_frame_magic_at :: proc(f: ^Blk_File, pos: int, magic: [4]u8) -> bool {
+	for i in 0 ..< 4 {
+		b := f.data[pos + i]
+		if f.xored {
+			b ~= f.key[(pos + i) & 7]
+		}
+		if b != magic[i] {
+			return false
+		}
+	}
+	return true
+}
+
 blk_record_iter_next :: proc(it: ^Blk_Record_Iter) -> (rec: Blk_Record, ok: bool) {
 	f := it.file
 	data := f.data
@@ -256,7 +277,23 @@ blk_record_iter_next :: proc(it: ^Blk_Record_Iter) -> (rec: Blk_Record, ok: bool
 		// end-of-data check must look at the raw bytes BEFORE decoding.
 		raw := data[it.pos:it.pos + 4]
 		if raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 {
-			return {}, false
+			// Normally the preallocated tail, and the end. But zeros can
+			// also be a hole with blocks after it (a node that crashed
+			// mid-write and resumed further on); stopping here would drop
+			// those blocks without a word. Look past the zeros: records
+			// resume only if what follows is a well-formed frame.
+			next := it.pos
+			for next + 8 <= len(data) && (^u64le)(raw_data(data[next:]))^ == 0 {
+				next += 8
+			}
+			for next < len(data) && data[next] == 0 {
+				next += 1
+			}
+			if next + 8 > len(data) || !blk_frame_magic_at(f, next, it.magic) {
+				return {}, false
+			}
+			it.pos = next
+			continue
 		}
 
 		// De-obfuscate the 8 framing bytes (magic + size); the block

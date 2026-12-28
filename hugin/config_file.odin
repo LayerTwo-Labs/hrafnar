@@ -49,6 +49,7 @@ File_Config :: struct {
 	esplora:     int, // -1 unset, 0 off, 1 on
 	esplora_bind: string,
 	query_workers: int,
+	cache_mb:      int,
 	workers:     int,
 	bucket_bits: int,
 	horizon:     int,
@@ -70,6 +71,7 @@ config_file_destroy :: proc(fc: ^File_Config) {
 	delete(fc.electrum_bind, fc.allocator)
 	delete(fc.electrum_banner, fc.allocator)
 	delete(fc.esplora_bind, fc.allocator)
+	delete(fc.magic, fc.allocator)
 }
 
 // config_file_find returns the first existing config file from the search
@@ -110,6 +112,7 @@ config_file_load :: proc(
 	fc.compact = -1
 	fc.esplora = -1
 	fc.query_workers = -1
+	fc.cache_mb = -1
 	fc.allocator = allocator
 
 	data, rerr := os.read_entire_file(path, context.temp_allocator)
@@ -212,6 +215,8 @@ config_file_load :: proc(
 			}
 		case "esplora_bind", "esplora-bind":
 			set_config_string(&fc.esplora_bind, value, allocator) or_return
+		case "cache_mb", "cache-mb":
+			fc.cache_mb = parse_config_uint(value) or_return
 		case "query_workers", "query-workers":
 			fc.query_workers = parse_config_uint(value) or_return
 		case "compact":

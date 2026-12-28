@@ -31,6 +31,14 @@ ELECTRUM_MAX_BUFFER :: 8 << 20 // per-connection request buffer cap (broadcasts 
 ELECTRUM_MAX_CONNS :: 250
 ELECTRUM_SEND_TIMEOUT :: 30 // seconds; a client that won't read gets dropped
 ELECTRUM_IDLE_TIMEOUT :: 10 // minutes without a request (wallets ping every ~minute)
+// Per-connection bounds. Without them one client could make the daemon hold
+// unbounded memory: a batch runs in a single worker with every result held
+// until the last, requests pipelined faster than they are answered queued
+// without limit, and responses to a client that never reads piled up.
+ELECTRUM_MAX_BATCH :: 500 // requests in one JSON-RPC batch
+ELECTRUM_MAX_PENDING :: 64 // pipelined requests waiting; reading pauses beyond this
+ELECTRUM_MAX_OUTQ :: 64 << 20 // unsent response bytes before the client is dropped
+ELECTRUM_MAX_SUBS :: 50_000 // scripthash subscriptions per connection
 
 // E_Sub_Action defers subscription mutations to the loop thread: worker
 // threads compute (including the status), the loop applies — the
@@ -45,6 +53,7 @@ E_Sub_Action :: struct {
 	kind:   E_Sub_Action_Kind,
 	sh:     [32]u8,
 	status: string, // owned by the handler's allocator; "" = null status
+	epoch:  u64, // the pool's change counter when the status was computed
 }
 
 // electrum_apply_actions performs the deferred registrations against a
@@ -54,6 +63,26 @@ electrum_apply_actions :: proc(srv: ^Electrum_Server, conn: ^E_Conn, actions: []
 		switch a.kind {
 		case .Scripthash_Sub:
 			e_register_sub(conn, a.sh, a.status)
+			// A first subscription starts the address's ordering afresh:
+			// results still in flight from before it are older than the
+			// status just registered, or the check below replaces both.
+			if a.sh not_in srv.status_seq {
+				srv.status_seq[a.sh] = srv.status_seq_next
+			}
+			// The status was computed on a worker. If a block or mempool
+			// change was announced since, that announcement went out
+			// before this subscription existed, and the client would sit
+			// on the old status until the address changed again. Recompute
+			// now; e_notify_sh pushes only if it really differs.
+			if srv.pool != nil && !conn.kill && a.epoch != sync.atomic_load(&srv.pool.epoch) {
+				if srv.ctx.mp != nil {
+					sync.rw_mutex_shared_lock(&srv.ctx.mp.lock)
+				}
+				e_notify_sh(srv, a.sh)
+				if srv.ctx.mp != nil {
+					sync.rw_mutex_shared_unlock(&srv.ctx.mp.lock)
+				}
+			}
 		case .Scripthash_Unsub:
 			e_unregister_sub(conn, a.sh)
 		case .Headers_Sub:
@@ -73,6 +102,7 @@ Electrum_Ctx :: struct {
 	version:     string, // e.g. "hrafnar 0.6.0"
 	max_history: int, // >0: refuse scripthash queries above this many history rows
 	mp_locked:   bool, // this request holds the mempool read lock
+	epoch:       u64, // pool change counter, read before the request took any state
 }
 
 // e_mp_suspend / e_mp_resume bracket a blocking call to bitcoind. Holding
@@ -103,6 +133,9 @@ Electrum_Server :: struct {
 	all_conns:    map[^E_Conn]struct {},
 	subs:         map[[32]u8]map[^E_Conn]struct {}, // scripthash -> subscribers
 	status_cache: map[[32]u8]string, // last status per subscribed scripthash (owned)
+	// Ordering of status results computed on workers (see e_status_apply).
+	status_seq:      map[[32]u8]u64, // per scripthash: the newest result applied
+	status_seq_next: u64,
 	pool:         ^E_Pool, // nil: requests handled inline (tests)
 	esplora_sock: nbio.TCP_Socket,
 	esplora_on:   bool,
@@ -118,6 +151,7 @@ electrum_server_init :: proc(srv: ^Electrum_Server, ctx: ^Electrum_Ctx, allocato
 	srv.all_conns = make(map[^E_Conn]struct {}, allocator)
 	srv.subs = make(map[[32]u8]map[^E_Conn]struct {}, allocator)
 	srv.status_cache = make(map[[32]u8]string, allocator)
+	srv.status_seq = make(map[[32]u8]u64, allocator)
 	srv.h_conns = make(map[^H_Conn]struct {}, allocator)
 }
 
@@ -153,6 +187,7 @@ electrum_server_destroy :: proc(srv: ^Electrum_Server) {
 		delete(status, srv.allocator)
 	}
 	delete(srv.status_cache)
+	delete(srv.status_seq)
 }
 
 // electrum_start binds and begins accepting. The current thread must have
@@ -221,6 +256,9 @@ E_Conn :: struct {
 	want_headers: bool,
 	busy:         bool, // a worker holds this connection's current request
 	pending:      [dynamic]string, // owned lines waiting their turn, in order
+	paused:       bool, // not reading: pending is full, lines wait in inbuf
+	overflow:     bool, // client is not reading its responses; close when the send returns
+	kill:         bool, // close at the next safe point on the loop thread
 }
 
 // electrum_conn_new allocates and registers a connection (shared by the
@@ -285,10 +323,35 @@ e_on_recv :: proc(op: ^nbio.Operation, conn: ^E_Conn) {
 		return
 	}
 
-	for {
-		nl := bytes.index_byte(conn.inbuf[:], '\n')
+	e_process_inbuf(conn)
+	e_flush(conn)
+	if e_pending_full(conn) {
+		// Stop reading until the queue drains (electrum_pool_drain
+		// resumes it). TCP backpressure does the rest.
+		conn.paused = true
+		return
+	}
+	e_arm_recv(conn)
+}
+
+@(private = "file")
+e_pending_full :: proc(conn: ^E_Conn) -> bool {
+	return conn.srv.pool != nil && len(conn.pending) >= ELECTRUM_MAX_PENDING
+}
+
+// e_process_inbuf dispatches complete lines from the receive buffer, up to
+// the pending limit. Consumed bytes are dropped once at the end — moving
+// the remainder down after every line made a buffer full of short lines
+// cost a memmove per line on the I/O thread.
+@(private = "file")
+e_process_inbuf :: proc(conn: ^E_Conn) {
+	consumed := 0
+	for !e_pending_full(conn) {
+		rest := conn.inbuf[consumed:]
+		nl := bytes.index_byte(rest, '\n')
 		if nl < 0 {break}
-		line := strings.trim_space(string(conn.inbuf[:nl]))
+		line := strings.trim_space(string(rest[:nl]))
+		consumed += nl + 1
 		if len(line) > 0 {
 			if conn.srv.pool != nil {
 				e_dispatch_line(conn, line)
@@ -300,12 +363,12 @@ e_on_recv :: proc(op: ^nbio.Operation, conn: ^E_Conn) {
 				append(&conn.outq, resp)
 			}
 		}
-		rest := len(conn.inbuf) - (nl + 1)
-		copy(conn.inbuf[:rest], conn.inbuf[nl + 1:])
+	}
+	if consumed > 0 {
+		rest := len(conn.inbuf) - consumed
+		copy(conn.inbuf[:rest], conn.inbuf[consumed:])
 		resize(&conn.inbuf, rest)
 	}
-	e_flush(conn)
-	e_arm_recv(conn)
 }
 
 @(private = "file")
@@ -313,7 +376,18 @@ e_flush :: proc(conn: ^E_Conn) {
 	if !conn.srv.started {
 		return // handler-level tests: output stays queued for inspection
 	}
-	if conn.sending || len(conn.outq) == 0 {
+	if conn.sending {
+		// A send is in flight and more keeps arriving: the client is not
+		// reading. Drop what is queued and close when the send returns
+		// (not here — callers are iterating subscriber sets).
+		if len(conn.outq) > ELECTRUM_MAX_OUTQ {
+			conn.overflow = true
+			clear(&conn.outq)
+			shrink(&conn.outq)
+		}
+		return
+	}
+	if len(conn.outq) == 0 {
 		return
 	}
 	conn.inflight, conn.outq = conn.outq, conn.inflight
@@ -337,7 +411,10 @@ e_on_sent :: proc(op: ^nbio.Operation, conn: ^E_Conn) {
 		e_maybe_free(conn)
 		return
 	}
-	if op.send.err != nil {
+	if op.send.err != nil || conn.overflow {
+		if conn.overflow {
+			log.warnf("hrafnar: electrum client not reading its responses (over %dMB queued), dropping", ELECTRUM_MAX_OUTQ >> 20)
+		}
 		e_close(conn)
 		return
 	}
@@ -373,10 +450,52 @@ e_maybe_free :: proc(conn: ^E_Conn) {
 // Protocol handling: one raw line in, one response line (or batch) out.
 // Pure request/response — separately testable without sockets.
 
+ELECTRUM_MAX_JSON_DEPTH :: 32
+
+// json_nesting_ok reports whether s nests arrays and objects no deeper
+// than max_depth. Brackets inside string literals do not count.
+json_nesting_ok :: proc(s: string, max_depth: int) -> bool {
+	depth := 0
+	in_string := false
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if in_string {
+			if c == '\\' {
+				i += 1
+			} else if c == '"' {
+				in_string = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			in_string = true
+		case '[', '{':
+			depth += 1
+			if depth > max_depth {
+				return false
+			}
+		case ']', '}':
+			depth -= 1
+		}
+	}
+	return true
+}
+
 // electrum_handle parses a JSON-RPC request line (single or batch) and
 // returns the full response including the trailing newline.
 electrum_handle :: proc(ctx: ^Electrum_Ctx, line: string, allocator := context.allocator, actions: ^[dynamic]E_Sub_Action = nil) -> string {
-	v, jerr := json.parse_string(line, .JSON, false, context.temp_allocator)
+	// core:encoding/json recurses once per nesting level with no limit, so
+	// a line of a few thousand '[' overflowed the worker's stack and took
+	// the whole daemon down. No Electrum request nests more than a few
+	// levels; refuse anything deeper before the parser sees it.
+	if !json_nesting_ok(line, ELECTRUM_MAX_JSON_DEPTH) {
+		return e_clone(`{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse error"},"id":null}` + "\n", allocator)
+	}
+	// Integers are parsed as integers. As doubles, a request id above 2^53
+	// came back as a different number, and the client could not match the
+	// response to its request.
+	v, jerr := json.parse_string(line, .JSON, true, context.temp_allocator)
 	if jerr != nil {
 		return e_clone(fmt.tprintf(`{{"jsonrpc":"2.0","error":{{"code":-32700,"message":"parse error"}},"id":null}}` + "\n"), allocator)
 	}
@@ -389,6 +508,9 @@ electrum_handle :: proc(ctx: ^Electrum_Ctx, line: string, allocator := context.a
 	case json.Array:
 		if len(t) == 0 {
 			return e_clone(fmt.tprintf(`{{"jsonrpc":"2.0","error":{{"code":-32600,"message":"empty batch"}},"id":null}}` + "\n"), allocator)
+		}
+		if len(t) > ELECTRUM_MAX_BATCH {
+			return e_clone(fmt.tprintf(`{{"jsonrpc":"2.0","error":{{"code":-32600,"message":"batch too large (limit %d requests)"}},"id":null}}` + "\n", ELECTRUM_MAX_BATCH), allocator)
 		}
 		b := strings.builder_make(context.temp_allocator)
 		strings.write_byte(&b, '[')
@@ -412,8 +534,15 @@ e_handle_one :: proc(ctx: ^Electrum_Ctx, req: json.Object, b: ^strings.Builder, 
 	id := strings.builder_make(context.temp_allocator)
 	if idv, has := req["id"]; has {
 		#partial switch iv in idv {
-		case json.Float:
+		case json.Integer:
 			fmt.sbprintf(&id, "%d", i64(iv))
+		case json.Float:
+			// Not an integer the parser could hold exactly (a fraction, an
+			// exponent, or beyond 64 bits). It used to be cut down to an
+			// integer, which is a different id; the shortest form that
+			// reads back as the same number is the closest to an echo.
+			fbuf: [40]byte
+			strings.write_string(&id, strings.trim_prefix(strconv.write_float(fbuf[:], f64(iv), 'g', -1, 64), "+"))
 		case json.String:
 			strings.write_byte(&id, '"')
 			e_json_escape(&id, iv)
@@ -654,7 +783,7 @@ e_dispatch :: proc(
 		}
 		if actions != nil {
 			st, _ := clone_string("" if empty else status, action_allocator)
-			append(actions, E_Sub_Action{kind = .Scripthash_Sub, sh = sh, status = st})
+			append(actions, E_Sub_Action{kind = .Scripthash_Sub, sh = sh, status = st, epoch = ctx.epoch})
 		}
 		if empty {
 			return "null", 0, ""
@@ -974,6 +1103,12 @@ E_Pool :: struct {
 	done:    [dynamic]E_Done,
 
 	threads: [dynamic]^thread.Thread,
+	// Bumped on the loop thread each time changes are announced to
+	// subscribers; workers stamp subscribe results with it.
+	epoch:   u64, // atomic
+	// Honour the deliberate-fault request line. Off unless a test turns it
+	// on: it used to be live on every public port.
+	fault_injection: bool,
 }
 
 E_Job :: struct {
@@ -983,9 +1118,20 @@ E_Job :: struct {
 	line:        string, // owned by pool.allocator
 	http_method: string, // owned (esplora)
 	http_body:   string, // owned (esplora)
+	// A status recomputation for subscribers of `sh` (no client, no
+	// strings). Checked before the other kinds, which tell themselves
+	// apart by which connection is nil.
+	status_job:  bool,
+	sh:          [32]u8,
+	seq:         u64,
 }
 
 E_Done :: struct {
+	status_job: bool,
+	sh:         [32]u8,
+	seq:        u64,
+	empty:      bool, // status job: the address has no history (null status)
+	failed:     bool, // status job: could not be computed
 	conn:    ^E_Conn,
 	hconn:   ^H_Conn,
 	status:  int, // esplora
@@ -1033,7 +1179,19 @@ worker_fault_handler :: proc(prefix, message: string, loc: runtime.Source_Code_L
 // e_fault_complete answers the faulted request's client so nothing hangs.
 @(private = "file")
 e_fault_complete :: proc(pool: ^E_Pool, job: ^E_Job) {
-	if job.hconn != nil {
+	// The faulted request never reached the code that frees these.
+	defer {
+		delete(job.line, pool.allocator)
+		delete(job.http_method, pool.allocator)
+		delete(job.http_body, pool.allocator)
+		job.line, job.http_method, job.http_body = "", "", ""
+	}
+	if job.status_job {
+		sync.mutex_lock(&pool.done_mu)
+		append(&pool.done, E_Done{status_job = true, sh = job.sh, seq = job.seq, failed = true})
+		sync.mutex_unlock(&pool.done_mu)
+		nbio.wake_up(pool.loop)
+	} else if job.hconn != nil {
 		resp, _ := clone_string("internal error", pool.allocator)
 		sync.mutex_lock(&pool.done_mu)
 		append(&pool.done, E_Done{hconn = job.hconn, status = 500, ctype = "text/plain", resp = resp})
@@ -1195,15 +1353,48 @@ e_worker_main :: proc(t: ^thread.Thread) {
 		// Deliberate fault hook: lets tests (and live probes) prove the
 		// containment works. Harmless in production — the "request" just
 		// gets the internal-error response.
-		if job.line == "__hrafnar_fault_injection__" {
+		if pool.fault_injection && job.line == "__hrafnar_fault_injection__" {
 			panic("injected request fault")
 		}
 
-		if job.hconn != nil {
+		if job.status_job {
+			ctx := Electrum_Ctx {
+				mp = pool.mp,
+			}
+			rec.ctx = &ctx
+			if pool.mp != nil {
+				sync.rw_mutex_shared_lock(&pool.mp.lock)
+				ctx.mp_locked = true
+			}
 			idx := index_slot_get(pool.slot)
 			rec.idx = idx
+			ctx.idx = idx
+			status, empty, serr := electrum_status(&ctx, job.sh)
+			if ctx.mp_locked {
+				sync.rw_mutex_shared_unlock(&pool.mp.lock)
+				ctx.mp_locked = false
+			}
+			index_release(idx)
+			rec.idx = nil
+			rec.active = false
+			d := E_Done {
+				status_job = true,
+				sh         = job.sh,
+				seq        = job.seq,
+				empty      = empty,
+				failed     = serr != nil,
+			}
+			if serr != nil {
+				log.warnf("hrafnar: electrum: status recompute failed: %v", serr)
+			} else if !empty {
+				d.resp, _ = clone_string(status, pool.allocator)
+			}
+			sync.mutex_lock(&pool.done_mu)
+			append(&pool.done, d)
+			sync.mutex_unlock(&pool.done_mu)
+			nbio.wake_up(pool.loop)
+		} else if job.hconn != nil {
 			ctx := Electrum_Ctx {
-				idx         = idx,
 				mp          = pool.mp,
 				rc          = pool.rc,
 				banner      = pool.banner,
@@ -1211,10 +1402,16 @@ e_worker_main :: proc(t: ^thread.Thread) {
 				max_history = pool.max_history,
 			}
 			rec.ctx = &ctx
+			// Mempool lock FIRST, then the index generation: index_publish
+			// swaps the generation and prunes the mempool under the write
+			// lock, so this order is what makes the pair consistent.
 			if pool.mp != nil {
 				sync.rw_mutex_shared_lock(&pool.mp.lock)
 				ctx.mp_locked = true
 			}
+			idx := index_slot_get(pool.slot)
+			rec.idx = idx
+			ctx.idx = idx
 			st, ct, resp := esplora_handle(&ctx, job.http_method, job.line, job.http_body, pool.allocator)
 			if ctx.mp_locked {
 				sync.rw_mutex_shared_unlock(&pool.mp.lock)
@@ -1231,29 +1428,53 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			sync.mutex_unlock(&pool.done_mu)
 			nbio.wake_up(pool.loop)
 		} else if job.conn == nil {
-			idx := index_slot_get(pool.slot)
-			rec.idx = idx
-			serve_connection(idx, pool.mp, job.unix_fd)
-			index_release(idx)
-			rec.idx = nil
-			rec.active = false
-		} else {
-			idx := index_slot_get(pool.slot)
-			rec.idx = idx
+			// Same discipline as the other two kinds of job: nothing is
+			// held while waiting on the client, the mempool lock is taken
+			// before the index generation (see index_publish), and both
+			// are recorded where the fault handler can release them — a
+			// fault here used to leave the mempool read-locked for good.
 			ctx := Electrum_Ctx {
-				idx         = idx,
+				mp = pool.mp,
+			}
+			rec.ctx = &ctx
+			buf: [1024]byte
+			if line := unix_read_request(job.unix_fd, buf[:]); line != "" {
+				if pool.mp != nil {
+					sync.rw_mutex_shared_lock(&pool.mp.lock)
+					ctx.mp_locked = true
+				}
+				idx := index_slot_get(pool.slot)
+				rec.idx = idx
+				response := serve_request(idx, pool.mp, line, context.temp_allocator)
+				if ctx.mp_locked {
+					sync.rw_mutex_shared_unlock(&pool.mp.lock)
+					ctx.mp_locked = false
+				}
+				index_release(idx)
+				rec.idx = nil
+				unix_send_response(job.unix_fd, response)
+			}
+			rec.active = false
+			posix.close(job.unix_fd)
+		} else {
+			ctx := Electrum_Ctx {
 				mp          = pool.mp,
 				rc          = pool.rc,
 				banner      = pool.banner,
 				version     = pool.version,
 				max_history = pool.max_history,
+				epoch       = sync.atomic_load(&pool.epoch), // before any state is read
 			}
 			actions := make([dynamic]E_Sub_Action, pool.allocator)
 			rec.ctx = &ctx
+			// Mempool lock first, then the generation (see index_publish).
 			if pool.mp != nil {
 				sync.rw_mutex_shared_lock(&pool.mp.lock)
 				ctx.mp_locked = true
 			}
+			idx := index_slot_get(pool.slot)
+			rec.idx = idx
+			ctx.idx = idx
 			resp := electrum_handle(&ctx, job.line, pool.allocator, &actions)
 			if ctx.mp_locked {
 				sync.rw_mutex_shared_unlock(&pool.mp.lock)
@@ -1290,6 +1511,11 @@ electrum_pool_drain :: proc(srv: ^Electrum_Server) {
 	sync.mutex_unlock(&pool.done_mu)
 
 	for &d in local {
+		if d.status_job {
+			e_status_apply(srv, &d)
+			delete(d.resp, pool.allocator)
+			continue
+		}
 		if d.hconn != nil {
 			h_complete(srv, &d)
 			delete(d.resp, pool.allocator)
@@ -1303,7 +1529,16 @@ electrum_pool_drain :: proc(srv: ^Electrum_Server) {
 			continue
 		}
 		electrum_apply_actions(srv, conn, d.actions[:])
-		append(&conn.outq, d.resp)
+		if conn.kill {
+			// Nothing touches conn after this: e_close frees it when no
+			// operation is outstanding.
+			e_done_free(pool, &d)
+			e_close(conn)
+			continue
+		}
+		if !conn.overflow {
+			append(&conn.outq, d.resp)
+		}
 		e_done_free(pool, &d)
 		conn.busy = false
 		if len(conn.pending) > 0 {
@@ -1312,6 +1547,14 @@ electrum_pool_drain :: proc(srv: ^Electrum_Server) {
 			conn.busy = true
 			conn.ops += 1
 			e_pool_submit(pool, conn, next)
+		}
+		if conn.paused && len(conn.pending) <= ELECTRUM_MAX_PENDING / 2 {
+			// Room again: take up the lines left in the buffer, then read.
+			e_process_inbuf(conn)
+			if !e_pending_full(conn) {
+				conn.paused = false
+				e_arm_recv(conn)
+			}
 		}
 		e_flush(conn)
 	}
@@ -1325,6 +1568,15 @@ electrum_pool_drain :: proc(srv: ^Electrum_Server) {
 @(private = "file")
 e_register_sub :: proc(conn: ^E_Conn, sh: [32]u8, status: string) {
 	srv := conn.srv
+	if sh not_in conn.subs && len(conn.subs) >= ELECTRUM_MAX_SUBS {
+		// Each subscription costs memory here and a status recompute on
+		// every block that touches it. The reply already went out saying
+		// "subscribed", so dropping it quietly would leave a wallet
+		// waiting for pushes that never come: close instead.
+		log.warnf("hrafnar: electrum client exceeded %d subscriptions, dropping", ELECTRUM_MAX_SUBS)
+		conn.kill = true
+		return
+	}
 	conn.subs[sh] = {}
 	set, has := &srv.subs[sh]
 	if !has {
@@ -1348,6 +1600,7 @@ e_unregister_sub :: proc(conn: ^E_Conn, sh: [32]u8) {
 			if old, ok := srv.status_cache[sh]; ok {
 				delete(old, srv.allocator)
 				delete_key(&srv.status_cache, sh)
+					delete_key(&srv.status_seq, sh)
 			}
 		}
 	}
@@ -1366,6 +1619,7 @@ e_unregister_conn :: proc(conn: ^E_Conn) {
 				if old, ok := srv.status_cache[sh]; ok {
 					delete(old, srv.allocator)
 					delete_key(&srv.status_cache, sh)
+					delete_key(&srv.status_seq, sh)
 				}
 			}
 		}
@@ -1389,7 +1643,42 @@ e_cache_status :: proc(srv: ^Electrum_Server, sh: [32]u8, status: string) {
 // electrum_notify recomputes status for touched subscribed scripthashes
 // (or all of them after a reorg) and pushes to their subscribers.
 electrum_notify :: proc(srv: ^Electrum_Server, touched: ^map[[32]u8]struct {}, all := false) {
+	// Counted even with no subscribers: a subscribe being computed on a
+	// worker right now is not in srv.subs yet (see electrum_apply_actions).
+	if srv.pool != nil {
+		sync.atomic_add(&srv.pool.epoch, 1)
+	}
 	if len(srv.subs) == 0 {
+		return
+	}
+	// With a worker pool the recomputation goes to it. A status is a full
+	// history query; done here, on the thread that does all network I/O,
+	// a block touching many subscribed addresses — or a reorg, which
+	// touches every one — stopped every connection until the last status
+	// was computed.
+	if srv.pool != nil && srv.started {
+		pool := srv.pool
+		n := 0
+		sync.mutex_lock(&pool.mu)
+		if all {
+			for sh in srv.subs {
+				srv.status_seq_next += 1
+				append(&pool.jobs, E_Job{status_job = true, sh = sh, seq = srv.status_seq_next})
+				n += 1
+			}
+		} else if touched != nil {
+			for sh in touched^ {
+				if sh in srv.subs {
+					srv.status_seq_next += 1
+					append(&pool.jobs, E_Job{status_job = true, sh = sh, seq = srv.status_seq_next})
+					n += 1
+				}
+			}
+		}
+		sync.mutex_unlock(&pool.mu)
+		for _ in 0 ..< n {
+			sync.sema_post(&pool.sem)
+		}
 		return
 	}
 	if srv.ctx.mp != nil {
@@ -1419,6 +1708,24 @@ electrum_notify :: proc(srv: ^Electrum_Server, touched: ^map[[32]u8]struct {}, a
 	}
 }
 
+// e_status_apply takes a status computed by a worker. Loop thread.
+//
+// Results can finish out of order. Each job carries the sequence number it
+// was queued with, and a job reads the index only after it was queued, so
+// the highest-numbered result for an address reflects everything announced
+// up to then: anything older than the last one applied is dropped.
+@(private = "file")
+e_status_apply :: proc(srv: ^Electrum_Server, d: ^E_Done) {
+	if d.failed || d.sh not_in srv.subs {
+		return
+	}
+	if last, ok := srv.status_seq[d.sh]; ok && last >= d.seq {
+		return
+	}
+	srv.status_seq[d.sh] = d.seq
+	e_status_push(srv, d.sh, d.resp, d.empty)
+}
+
 @(private = "file")
 e_notify_sh :: proc(srv: ^Electrum_Server, sh: [32]u8) {
 	status, empty, serr := electrum_status(srv.ctx, sh)
@@ -1426,6 +1733,18 @@ e_notify_sh :: proc(srv: ^Electrum_Server, sh: [32]u8) {
 		log.warnf("hrafnar: electrum: status recompute failed: %v", serr)
 		return
 	}
+	// An inline result is newer than anything a worker was asked for
+	// before now; later worker results (higher numbers) still apply.
+	if srv.pool != nil {
+		srv.status_seq[sh] = srv.status_seq_next
+	}
+	e_status_push(srv, sh, status, empty)
+}
+
+// e_status_push records a freshly computed status and, if it differs from
+// the last one sent, pushes it to the address's subscribers. Loop thread.
+@(private = "file")
+e_status_push :: proc(srv: ^Electrum_Server, sh: [32]u8, status: string, empty: bool) {
 	new_status := "" if empty else status
 	if old, ok := srv.status_cache[sh]; ok && old == new_status {
 		return
@@ -1448,7 +1767,7 @@ e_notify_sh :: proc(srv: ^Electrum_Server, sh: [32]u8) {
 	}
 	if set, has := srv.subs[sh]; has {
 		for conn in set {
-			if conn.dead {continue}
+			if conn.dead || conn.overflow {continue}
 			append(&conn.outq, line)
 			e_flush(conn)
 		}
@@ -1504,9 +1823,20 @@ e_history_guard :: proc(ctx: ^Electrum_Ctx, sh: [32]u8) -> (ecode: int, emsg: st
 @(private = "file")
 e_uint_param :: proc(params: json.Array, i: int) -> (v: int, ok: bool) {
 	if i >= len(params) {return 0, false}
-	f, fok := params[i].(json.Float)
-	if !fok || f < 0 {return 0, false}
-	return int(f), true
+	// Whole numbers that fit a u32 only: every caller narrows to one (a
+	// height, a position, a count), where 2^32 wrapped to 0 and answered
+	// with the genesis block, and 1e300 converted to garbage.
+	#partial switch n in params[i] {
+	case json.Integer:
+		if n < 0 || i64(n) > i64(max(u32)) {return 0, false}
+		return int(n), true
+	case json.Float:
+		// Still a number when written as 5.0 or 1e3.
+		f := f64(n)
+		if !(f >= 0 && f <= f64(max(u32))) || f != f64(u64(f)) {return 0, false}
+		return int(f), true
+	}
+	return 0, false
 }
 
 @(private = "file")
@@ -1589,6 +1919,7 @@ e_json_escape :: proc(b: ^strings.Builder, s: string) {
 // flight per connection, the rest wait in the buffer).
 
 ESPLORA_MAX_REQUEST :: 1 << 20 // headers + body cap (broadcast hex fits well within)
+ESPLORA_MAX_BACKLOG :: 8 << 20 // unsent response bytes above which the next pipelined request waits
 
 H_Conn :: struct {
 	srv:      ^Electrum_Server,
@@ -1669,7 +2000,17 @@ h_on_recv :: proc(op: ^nbio.Operation, conn: ^H_Conn) {
 		h_close(conn)
 		return
 	}
+	// h_try_dispatch closes the connection on a malformed request, and
+	// h_close frees it once no operation is outstanding. Hold one across
+	// the call so the struct outlives it; arming a recv on a freed
+	// connection was a use-after-free any client could trigger.
+	conn.ops += 1
 	h_try_dispatch(conn)
+	conn.ops -= 1
+	if conn.dead {
+		h_maybe_free(conn)
+		return
+	}
 	h_arm_recv(conn)
 }
 
@@ -1678,6 +2019,12 @@ h_on_recv :: proc(op: ^nbio.Operation, conn: ^H_Conn) {
 @(private = "file")
 h_try_dispatch :: proc(conn: ^H_Conn) {
 	if conn.busy || conn.dead {
+		return
+	}
+	// A client that pipelines requests and does not read the answers: do
+	// not compute more until what is queued has gone out (h_on_sent comes
+	// back here). Without this the unsent responses grew without bound.
+	if len(conn.outq) + len(conn.inflight) > ESPLORA_MAX_BACKLOG {
 		return
 	}
 	data := string(conn.inbuf[:])
@@ -1805,6 +2152,14 @@ h_on_sent :: proc(op: ^nbio.Operation, conn: ^H_Conn) {
 	}
 	clear(&conn.inflight)
 	h_flush(conn)
+	// A pipelined request may have been waiting for the backlog to drain.
+	// Same hold as in h_on_recv: dispatch can close the connection.
+	conn.ops += 1
+	h_try_dispatch(conn)
+	conn.ops -= 1
+	if conn.dead {
+		h_maybe_free(conn)
+	}
 }
 
 @(private = "file")
