@@ -27,7 +27,7 @@ The only requirement is the [Odin compiler](https://odin-lang.org/docs/install/)
 **`dev-2026-08` or newer**. That is a hard minimum, not a preference: the hardware
 CRC32C path uses ARM intrinsics added in `dev-2026-08`, and the temporary-allocator
 API changed in the same release, so older compilers fail to build rather than
-silently degrade. There is nothing else to install — no package manager, no build
+silently degrade. Releases and CI build with `dev-2026-12a`, the current release. There is nothing else to install — no package manager, no build
 system. The repository plus Odin's core library are the entire dependency graph.
 
 **macOS:**
@@ -40,10 +40,13 @@ odin version          # must report dev-2026-08 or newer
 **Linux (amd64 or arm64)** — Odin ships official tarballs per release:
 
 ```sh
-ODIN_VERSION=dev-2026-08
+ODIN_VERSION=dev-2026-12a
 ARCH=amd64                                  # or arm64
-curl -fsSL -o odin.tar.gz \
-  "https://github.com/odin-lang/Odin/releases/download/$ODIN_VERSION/odin-linux-$ARCH-$ODIN_VERSION.tar.gz"
+# The archive's name is usually odin-linux-$ARCH-$ODIN_VERSION.tar.gz, but not
+# always (dev-2026-12a's ends in "-christmas"), so ask the release for it.
+URL=$(curl -fsSL "https://api.github.com/repos/odin-lang/Odin/releases/tags/$ODIN_VERSION" |
+  grep -o "https://[^\"]*odin-linux-$ARCH-[^\"]*\.tar\.gz")
+curl -fsSL -o odin.tar.gz "$URL"
 mkdir -p ~/odin && tar -xzf odin.tar.gz -C ~/odin
 
 # The archive extracts to a directory named after the nightly date, not the
@@ -490,81 +493,143 @@ put as clients climb, you have headroom.
 
 ## Benchmarks
 
-Measured against [hematite](https://github.com/Psycarlo/hematite), an Esplora and
-Electrum server with the same job, following the method its README describes: a regtest
-chain of 1,500 blocks holding 2.9 million transactions, both servers reading the same
-node's files on the same machine, one after the other.
+Measured against [hematite](https://github.com/Psycarlo/hematite) and
+[Blockstream's electrs](https://github.com/Blockstream/electrs) (`ef44179`), two Esplora
+and Electrum servers with the same job, following the method hematite's README
+describes: a regtest chain of 1,500 blocks holding 2.9 million transactions, every
+server reading the same node's files on the same machine, one at a time.
 
 Read these as a comparison on one machine on one day, not as absolute figures. The
 machine is a 10-core Apple M1 Max laptop running macOS; nothing here was run on Linux.
 The load generator is ours (one blocking thread per connection) and shares the machine
 with the server, so the rows near 140,000 requests/second show the ceiling of that
-arrangement rather than of either server. Runs vary by several percent, and the
-block-arrival figures by more.
+arrangement rather than of any server. Runs vary by several percent — a difference
+under 10% is noise — and the block-arrival figures vary by more. All three were run
+with their defaults; hrafnar with an exact index, 4 I/O threads and 5 query workers.
 
-**Building the index** (median of 3):
+**Building the index:**
 
-| | hrafnar | hrafnar, compact | hematite |
+| | hrafnar | hrafnar, compact | hematite | electrs |
+|---|---:|---:|---:|---:|
+| wall time | 0.97 s | 0.94 s | 0.96 s | 52.9 s |
+| CPU time | 5.1 s | 4.7 s | 4.5 s | 85 s |
+| peak memory | 1,456 MB | 1,527 MB | 870 MB | 5,343 MB |
+| index on disk | 584 MB | 293 MB | 638 MB | 1,618 MB |
+
+hrafnar's figure is the `index` command; the others' is the time from start until the
+server answers with the tip. hrafnar and hematite are medians of 3 runs, electrs one run.
+
+**Requests per second**, 32 connections, caches warm, median of five one-second runs:
+
+| request | hrafnar | hematite | electrs |
 |---|---:|---:|---:|
-| wall time | 0.97 s | 0.94 s | 0.96 s |
-| CPU time | 5.1 s | 4.7 s | 4.5 s |
-| peak memory | 1,456 MB | 1,527 MB | 870 MB |
-| index on disk | 584 MB | 293 MB | 638 MB |
+| REST transaction | 132,400 | 135,500 | 128,100 |
+| REST merkle proof | 137,600 | 16,600 | 6,400 |
+| REST address | 129,000 | 140,400 | 132,300 |
+| REST address transactions | 111,900 | 98,100 | 57,200 |
+| REST address UTXOs | 128,700 | 138,500 | 132,900 |
+| REST busy address (28,745 history entries) | 129,200 | 142,100 | 132,900 |
+| REST busy address, transactions page | 51,500 | 20,900 | 23,100 |
+| REST busy address, UTXOs (7 MB response) | 551 | refused ¹ | refused ¹ |
+| REST block transactions page | 69,800 | 50,700 | 20,800 |
+| REST tip height | 144,300 | 145,500 | 140,700 |
+| Electrum transaction | 142,400 | 140,600 | 111,800 |
+| Electrum merkle proof | 140,800 | 16,900 | 6,300 |
+| Electrum balance | 142,700 | 145,400 | 109,700 |
+| Electrum history | 141,200 | 141,700 | 107,600 |
+| Electrum history, ~290 entries | 73,300 | 78,400 | 27,200 |
+| Electrum unspent, ~290 entries | 69,100 | 38,900 | 17,100 |
+| Electrum balance, busy script | 143,900 | 144,600 | 111,200 |
 
-hrafnar's figure is the `index` command; hematite's is the time from start until it
-serves the tip.
+¹ hematite and electrs refuse address listings above 500 entries by default; hrafnar
+returns all 28,745 outputs.
 
-**Requests per second**, 32 connections, caches warm, median of five one-second runs.
-hrafnar with an exact index, 4 I/O threads and 5 query workers; hematite with its
-defaults (4 HTTP threads):
+hematite's and electrs's transaction pages are about 15% larger than hrafnar's for the
+same transactions, so those rows are not byte for byte the same work.
 
-| request | hrafnar | hematite |
-|---|---:|---:|
-| REST transaction | 136,700 | 133,200 |
-| REST merkle proof | 138,600 | 16,500 |
-| REST address | 139,900 | 139,400 |
-| REST address transactions | 115,600 | 97,700 |
-| REST address UTXOs | 139,100 | 138,500 |
-| REST busy address (28,745 history entries) | 140,700 | 137,100 |
-| REST busy address, transactions page | 60,900 | 20,600 ¹ |
-| REST busy address, UTXOs (7 MB response) | 554 | refused ² |
-| REST block transactions page | 69,100 | 48,700 |
-| REST tip height | 143,400 | 144,700 |
-| Electrum transaction | 141,000 | 139,000 |
-| Electrum merkle proof | 140,500 | 16,600 |
-| Electrum balance | 142,400 | 143,400 |
-| Electrum history | 140,400 | 143,000 |
-| Electrum history, ~290 entries | 70,000 | 74,500 |
-| Electrum unspent, ~290 entries | 58,400 | 36,900 |
-| Electrum balance, busy script | 142,700 | 145,400 |
+**Time per request, one connection** — median / 99th percentile, from the request
+leaving the client to the last byte of the response arriving. With nothing else in the
+queue this is what a single request costs:
 
-¹ An earlier run the same day, with the chain a few hundred empty blocks shorter,
-measured hematite at 56,100 here. We do not know what accounts for the difference.
-² hematite refuses address listings above 500 entries by default; hrafnar returns all
-28,745 outputs.
+| request | hrafnar | hematite | electrs |
+|---|---:|---:|---:|
+| REST transaction | 26 µs / 54 µs | 29 µs / 45 µs | 43 µs / 62 µs |
+| REST merkle proof | 26 µs / 50 µs | 287 µs / 308 µs | 1.4 ms / 1.5 ms |
+| REST address | 26 µs / 50 µs | 24 µs / 37 µs | 34 µs / 50 µs |
+| REST address transactions | 61 µs / 98 µs | 45 µs / 80 µs | 112 µs / 218 µs |
+| REST address UTXOs | 29 µs / 53 µs | 26 µs / 40 µs | 36 µs / 52 µs |
+| REST busy address (28,745 history entries) | 24 µs / 50 µs | 23 µs / 36 µs | 32 µs / 47 µs |
+| REST busy address, transactions page | 87 µs / 122 µs | 106 µs / 126 µs | 361 µs / 389 µs |
+| REST busy address, UTXOs (7 MB response) | 11.5 ms / 12.0 ms | refused | refused |
+| REST block transactions page | 91 µs / 127 µs | 80 µs / 100 µs | 441 µs / 516 µs |
+| REST tip height | 20 µs / 44 µs | 22 µs / 34 µs | 23 µs / 36 µs |
+| Electrum transaction | 22 µs / 47 µs | 25 µs / 39 µs | 28 µs / 45 µs |
+| Electrum merkle proof | 27 µs / 52 µs | 289 µs / 317 µs | 1.4 ms / 1.4 ms |
+| Electrum balance | 24 µs / 47 µs | 22 µs / 35 µs | 33 µs / 49 µs |
+| Electrum history | 26 µs / 52 µs | 23 µs / 36 µs | 35 µs / 50 µs |
+| Electrum history, ~290 entries | 83 µs / 113 µs | 58 µs / 77 µs | 287 µs / 327 µs |
+| Electrum unspent, ~290 entries | 95 µs / 130 µs | 104 µs / 124 µs | 339 µs / 386 µs |
+| Electrum balance, busy script | 23 µs / 50 µs | 22 µs / 34 µs | 29 µs / 50 µs |
 
-hematite's transaction pages are about 15% larger than hrafnar's for the same
-transactions, so those rows are not byte for byte the same work.
+hrafnar answers the simplest requests on the thread that read them and hands anything
+heavier to a worker. That handoff is visible here: on the mid-weight rows (history of
+a few hundred entries, pages of transactions) a lone request waits a few tens of
+microseconds for a worker to wake, where under load the same rows are level or ahead.
+
+<details>
+<summary>Time per request at 32 connections</summary>
+
+<br />
+
+Median / 99th percentile in the same runs as the requests-per-second table. With 32
+requests always in flight the median is mostly queueing — 32 divided by the rate — so
+the 99th percentile is the figure that says something the table above does not.
+
+| request | hrafnar | hematite | electrs |
+|---|---:|---:|---:|
+| REST transaction | 241 µs / 312 µs | 234 µs / 305 µs | 246 µs / 453 µs |
+| REST merkle proof | 231 µs / 310 µs | 994 µs / 6.3 ms | 4.8 ms / 9.4 ms |
+| REST address | 249 µs / 312 µs | 225 µs / 303 µs | 237 µs / 376 µs |
+| REST address transactions | 261 µs / 884 µs | 300 µs / 785 µs | 551 µs / 1.1 ms |
+| REST address UTXOs | 247 µs / 312 µs | 228 µs / 300 µs | 236 µs / 392 µs |
+| REST busy address (28,745 history entries) | 246 µs / 302 µs | 222 µs / 296 µs | 237 µs / 368 µs |
+| REST busy address, transactions page | 586 µs / 1.3 ms | 959 µs / 5.0 ms | 1.4 ms / 2.5 ms |
+| REST busy address, UTXOs (7 MB response) | 58.2 ms / 63.8 ms | refused | refused |
+| REST block transactions page | 446 µs / 716 µs | 670 µs / 1.6 ms | 1.5 ms / 2.9 ms |
+| REST tip height | 219 µs / 295 µs | 216 µs / 296 µs | 224 µs / 321 µs |
+| Electrum transaction | 222 µs / 300 µs | 225 µs / 298 µs | 284 µs / 348 µs |
+| Electrum merkle proof | 225 µs / 311 µs | 1.6 ms / 6.6 ms | 2.0 ms / 127.7 ms |
+| Electrum balance | 221 µs / 309 µs | 217 µs / 296 µs | 290 µs / 359 µs |
+| Electrum history | 224 µs / 312 µs | 223 µs / 300 µs | 295 µs / 364 µs |
+| Electrum history, ~290 entries | 434 µs / 694 µs | 404 µs / 952 µs | 368 µs / 3.0 ms |
+| Electrum unspent, ~290 entries | 458 µs / 722 µs | 838 µs / 3.4 ms | 478 µs / 50.2 ms |
+| Electrum balance, busy script | 220 µs / 303 µs | 218 µs / 297 µs | 285 µs / 353 µs |
+
+</details>
 
 **A new block**, mined empty on top of that chain:
 
-| | hrafnar | hematite |
-|---|---:|---:|
-| reaches one Electrum subscriber | 9–11 ms | 10–27 ms |
-| reaches all of 1,800 clients (each subscribed to headers and 20 scripts) | 21–63 ms | 23–54 ms |
-| 1,800 clients connected and subscribed | 0.9 s | 0.2–0.4 s |
-| daemon memory after the request run | 879 MB | 1,593 MB |
+| | hrafnar | hematite | electrs |
+|---|---:|---:|---:|
+| reaches one Electrum subscriber | 10 ms | 25 ms | 4.6 s |
+| reaches all of 1,800 clients (each subscribed to headers and 20 scripts) | 40 ms | 47 ms | 3.5 s |
+| 1,800 clients connected and subscribed | 0.36 s | 0.26 s | 0.27 s |
+| daemon memory after the request run | 947 MB | 1,478 MB | 477 MB |
+| daemon memory with the 1,800 clients | 964 MB | 1,009 MB | 926 MB |
 
-The ranges are across runs; for the 1,800-client row they overlap entirely and we could
-not measure a consistent difference.
+Medians of 12 blocks for one subscriber and of 3 for the 1,800. Across the day's runs
+the 1,800-client figure moved between 20 and 65 ms for both hrafnar and hematite, so
+treat those two as level. electrs learns of blocks by polling its node every few
+seconds, which is what its figure shows.
 
 **What the benchmark does not cover.** A regtest chain of 1,500 blocks says nothing
-about a chain of 900,000. One number that does: on a synthetic chain with 900,000
-headers, hrafnar's catch-up cycle for one new block takes about 0.12 s, of which about
-65 ms is before the block is served. Compact indexes are not in the table: their
-transaction and merkle requests run at the speeds above, their address queries much
-slower (around 22,000 requests/second for a small address, a few hundred for a
-290-entry history). For serving figures on mainnet, see [Status](#status).
+about a chain of 900,000, and one that fits in memory says nothing about a cold disk.
+One number that does reach further: on a synthetic chain with 900,000 headers, hrafnar's
+catch-up cycle for one new block takes about 0.12 s, of which about 65 ms is before the
+block is served. Compact indexes are not in the tables: their transaction and merkle
+requests run at the speeds above, their address queries much slower (around 22,000
+requests/second for a small address, a few hundred for a 290-entry history). For
+serving figures on mainnet, see [Status](#status).
 
 ## Configuration
 
@@ -798,8 +863,8 @@ Running against mainnet and verified end to end by real wallets over both protoc
 - eCash mainnet (and its signet and regtest) is supported alongside Bitcoin: its
   network magic and ports, Bitcoin's address formats, and per-block ASERT difficulty — see
   [Running against eCash](#running-against-ecash)
-- on a regtest benchmark against a comparable server, level or ahead on nearly every
-  request type and on new-block latency — see [Benchmarks](#benchmarks)
+- on a regtest benchmark against hematite and Blockstream's electrs, level or ahead on
+  nearly every request type and on new-block latency — see [Benchmarks](#benchmarks)
 - hot paths use SIMD and hardware instructions where they earn it: block
   de-obfuscation at ~50 GB/s (36x the scalar loop) and CRC32C on the CPU's own
   instruction (4.4x the table), both runtime-detected so one binary serves every CPU
