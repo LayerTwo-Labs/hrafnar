@@ -29,6 +29,7 @@ usage:
   hrafnar catchup  [--datadir D --index I | --config F]
   hrafnar daemon   [--datadir D --index I | --config F] [--poll SECONDS] [--foreground]
   hrafnar stop     [--index I | --config F]
+  hrafnar backfill-txids [--datadir D --index I | --config F] [--workers N]
   hrafnar balance  <address|scripthash>
   hrafnar history  <address|scripthash> [--from H] [--limit N]
   hrafnar utxos    <address|scripthash>
@@ -76,7 +77,7 @@ main :: proc() {
 	command := os.args[1]
 	needs_target: bool
 	switch command {
-	case "index", "catchup", "daemon", "stop", "tip", "feehist", "logs":
+	case "index", "catchup", "daemon", "stop", "tip", "feehist", "logs", "backfill-txids":
 		needs_target = false
 	case "version", "-v", "--version":
 		fmt.printfln("hrafnar %s", VERSION)
@@ -340,6 +341,12 @@ run :: proc(command: string, opt: ^Options, cfg: hugin.Config) -> hugin.Error {
 		lock := hugin.index_lock_acquire(cfg.index_dir) or_return
 		defer hugin.index_lock_release(&lock)
 		return hugin.catchup_run(cfg)
+	case "backfill-txids":
+		// No writer lock: this writes only the txid store, whose appends
+		// are safe beside a daemon's.
+		hugin.stop_signals_install()
+		_, berr := hugin.txid_backfill_run(cfg)
+		return berr
 	case "daemon":
 		return hugin.daemon_run(cfg, int(opt.poll), fmt.tprintf("hrafnar %s", VERSION))
 	case "stop":

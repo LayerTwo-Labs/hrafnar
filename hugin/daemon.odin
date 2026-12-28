@@ -291,6 +291,13 @@ daemon_should_stop :: proc(stop: ^bool) -> bool {
 	return sync.atomic_load(&stop_requested)
 }
 
+// stop_signals_install makes SIGINT and SIGTERM set the stop flag, for a
+// long one-shot command that wants to finish cleanly.
+stop_signals_install :: proc() {
+	posix.signal(.SIGINT, handle_stop_signal)
+	posix.signal(.SIGTERM, handle_stop_signal)
+}
+
 // stop_was_requested is checked from long-running build/catch-up loops so
 // SIGINT aborts promptly instead of being swallowed until serving starts.
 @(private)

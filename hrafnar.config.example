@@ -81,8 +81,8 @@ network = mainnet
 ; arithmetic), so that merkle proofs and history lookups for blocks not in
 ; memory read no block. Off: nothing more is written (what is already
 ; there is still used), and those requests read the block instead — and
-; hash all of it, for a proof. Can be changed at any time; only a rebuild
-; stores the blocks indexed while it was off.
+; hash all of it, for a proof. Can be changed at any time; `hrafnar
+; backfill-txids` stores the blocks indexed while it was off.
 ;txids = off
 
 ; --- mempool (unconfirmed transactions) --------------------------------

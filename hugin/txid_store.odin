@@ -41,10 +41,13 @@ package hugin
 // chain every time, by more than a checksum.
 //
 // Writes need no ordering between the two files for the same reason. The
-// bulk build writes records from all its workers at once (each claims its
-// span of txids.dat with one atomic add) and syncs both files at the
-// end; catch-up writes a block's record when the block is promoted into
-// the main body, and never one for a block a reorg can still replace.
+// bulk build writes records from all its workers and syncs both files at
+// the end; catch-up writes a block's record when the block is promoted
+// into the main body, and never one for a block a reorg can still
+// replace; a backfill (txid_backfill.odin) writes the records an older
+// index lacks, possibly while a daemon is promoting. A record is appended
+// under flock on txids.dat, so writers in different processes never
+// claim the same bytes; its index record is written only after it.
 
 import "base:runtime"
 import "core:log"
@@ -75,7 +78,7 @@ TXID_IDX_MAGIC := [8]u8{'H', 'R', 'T', 'X', 'I', 'D', 'X', 0}
 Txid_Store :: struct {
 	dat:       ^os.File,
 	idx:       ^os.File,
-	dat_end:   i64, // atomic: where the next record goes (writers only)
+	append_mu: sync.Mutex, // with flock on dat: one record appended at a time
 	writable:  bool,
 	complaints: int, // atomic: damaged records reported so far
 	allocator: runtime.Allocator,
@@ -121,14 +124,6 @@ txid_store_open :: proc(
 	if herr == nil {
 		herr = txid_header_check(idx, TXID_IDX_MAGIC, writable)
 	}
-	size: i64
-	if herr == nil {
-		sz, serr := os.file_size(dat)
-		size = sz
-		if serr != nil {
-			herr = serr
-		}
-	}
 	if herr != nil {
 		os.close(dat)
 		os.close(idx)
@@ -139,7 +134,6 @@ txid_store_open :: proc(
 	s.idx = idx
 	s.writable = writable
 	s.allocator = allocator
-	s.dat_end = max(size, TXID_HEADER_LEN)
 	return s, nil
 }
 
@@ -333,11 +327,22 @@ txid_store_put :: proc(
 			}
 		}
 	}
-	offset := sync.atomic_add(&s.dat_end, i64(total))
-	n := os.write_at(s.dat, buf, offset) or_return
-	if n != total {
-		return Corruption.Truncated
+	// Appended at the file's end as it is now, under a lock that other
+	// processes honour too: the daemon writes records as it promotes
+	// blocks while a backfill (txid_backfill.odin) writes older ones.
+	offset: i64
+	{
+		sync.mutex_lock(&s.append_mu)
+		defer sync.mutex_unlock(&s.append_mu)
+		file_lock_exclusive(s.dat) or_return
+		defer file_unlock(s.dat)
+		offset = max(os.file_size(s.dat) or_return, TXID_HEADER_LEN)
+		n := os.write_at(s.dat, buf, offset) or_return
+		if n != total {
+			return Corruption.Truncated
+		}
 	}
+	n: int
 
 	rec: [TXID_IDX_REC]byte
 	put_u64le(rec[0:], u64(offset))

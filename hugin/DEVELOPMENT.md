@@ -397,12 +397,22 @@ txids has its root checked as one built from the block does. Every reader falls 
 block file, so a missing or damaged store costs time, never an answer; an index built before
 the store existed simply has none.
 
-Written in two places. Phase 1 of the bulk build writes each block's record from the worker
-that parsed it (workers claim their span of `txids.dat` with an atomic add); writing a record
+Written in three places. Phase 1 of the bulk build writes each block's record from the worker
+that parsed it; writing a record
 works out the merkle tree, so the build takes its merkle-root check from there instead of
 doing it twice. Both files are synced at the end of the phase. Promotion writes the records of
 the blocks it moves into the main body, from their txloc rows (ordered by offset, which is
 transaction order), and syncs. A block still in the recent tier is never stored.
+
+The third is `hrafnar backfill-txids` (`txid_backfill.odin`), for an index built before the
+store or with it off: every main-body height without a record is read from its block file,
+hashed, checked against the header's merkle root by the put, and written. It opens the index
+read-only and takes no writer lock, so it runs beside a daemon. That is safe because a record
+is appended to `txids.dat` under `flock` on that file (and a mutex within a process), so two
+writers never claim the same bytes; the index record of a height is written after its data;
+and the two never write the same height — the backfill stops below the recent tier as it was
+when it started, promotion writes what leaves the tier afterwards. It is resumable by
+construction: it does what is missing.
 
 ### 5.5 Caches on the serving path
 

@@ -92,6 +92,7 @@ hrafnar/
     txloc_cache.odin        main-body transaction locations by txid, self-validating likewise
     prevout_cache.odin      output value and script by outpoint (a txid fixes these for good)
     txid_store.odin         every main-body block's txids on disk, with merkle nodes; self-validating
+    txid_backfill.odin      fills that store in for an index built without it, beside a daemon
     inline.odin             work budget for requests answered on an I/O thread
     jsonw.odin              direct JSON writers for hot response paths
     hex.odin                hex encoding, sixteen bytes at a time
@@ -198,6 +199,7 @@ odin test tests/munin -define:ODIN_TEST_THREADS=8
 ```
 ./bin/hrafnar index   --datadir ~/.bitcoin/blocks --index ./index
 ./bin/hrafnar catchup --datadir ~/.bitcoin/blocks --index ./index
+./bin/hrafnar backfill-txids                     # store txids of blocks indexed without them
 ./bin/hrafnar daemon  [--poll SECONDS]           # catch-up loop + query socket
 ./bin/hrafnar balance <address>
 ./bin/hrafnar history <address> [--from HEIGHT] [--limit N]

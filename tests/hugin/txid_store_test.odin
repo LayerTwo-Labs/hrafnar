@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:testing"
+import "core:thread"
 
 import hugin "../../hugin"
 
@@ -382,4 +383,202 @@ test_txid_store_proofs :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, !refused, "%d txids: a proof was given that does not lead to the header's root", n)
 	}
+}
+
+// Two writers that know nothing of each other — two opens of the store,
+// as a daemon promoting blocks and a backfill are — never write over one
+// another: every record of both reads back whole.
+@(test)
+test_txid_store_two_writers :: proc(t: ^testing.T) {
+	dir, derr := os.make_directory_temp("", "hugin_txtwo_*", context.allocator)
+	testing.expect_value(t, derr, nil)
+	defer {
+		os.remove_all(dir)
+		delete(dir)
+	}
+	PER :: 400
+	Writer :: struct {
+		store: ^hugin.Txid_Store,
+		which: int,
+		err:   hugin.Error,
+	}
+	two_ids :: proc(h: int, buf: [][32]u8) -> [][32]u8 {
+		n := 1 + (h * 37) % len(buf)
+		for &id, i in buf[:n] {
+			for &b, j in id {b = u8(i * 5 + j * 11 + h * 3) ~ u8(h >> 8)}
+		}
+		return buf[:n]
+	}
+	two_hash :: proc(h: int) -> (hash: [32]u8) {
+		for &b, j in hash {b = u8(h + j * 17) ~ u8(h >> 8)}
+		return
+	}
+	writers: [2]Writer
+	threads: [2]^thread.Thread
+	for &w, i in writers {
+		store, oerr := hugin.txid_store_open(dir, true)
+		testing.expect_value(t, oerr, nil)
+		if oerr != nil {return}
+		w.store = store
+		w.which = i
+	}
+	for &w, i in writers {
+		threads[i] = thread.create(proc(th: ^thread.Thread) {
+			w := (^Writer)(th.data)
+			buf: [150][32]u8
+			for k in 0 ..< PER {
+				h := k * 2 + w.which
+				if err := hugin.txid_store_put(w.store, u32(h), two_hash(h), two_ids(h, buf[:])); err != nil {
+					w.err = err
+					return
+				}
+			}
+		})
+		threads[i].init_context = context
+		threads[i].data = &w
+		thread.start(threads[i])
+	}
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	for &w in writers {
+		testing.expect_value(t, w.err, nil)
+		hugin.txid_store_close(w.store)
+	}
+
+	r, rerr := hugin.txid_store_open(dir, false)
+	testing.expect_value(t, rerr, nil)
+	if rerr != nil || r == nil {return}
+	defer hugin.txid_store_close(r)
+	bad := 0
+	{
+		context.logger = log.nil_logger() // damage would be reported at error level
+		buf, got: [150][32]u8
+		for h in 0 ..< PER * 2 {
+			want := two_ids(h, buf[:])
+			count, ok := hugin.txid_store_count(r, u32(h), two_hash(h))
+			if !ok || count != len(want) || !hugin.txid_store_block(r, u32(h), two_hash(h), got[:count]) {
+				bad += 1
+				continue
+			}
+			for id, i in want {
+				if got[i] != id {
+					bad += 1
+					break
+				}
+			}
+		}
+	}
+	testing.expectf(t, bad == 0, "%d of %d records did not read back", bad, PER * 2)
+}
+
+// An index built without the store gets one from a backfill: a record for
+// every main-body block and none for a block still in the recent tier,
+// answers unchanged, and a second run with nothing left to do.
+@(test)
+test_txid_backfill :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 1) // horizon 1, promote_batch 1
+	defer world_destroy(&w)
+	w.cfg.txids_off = true
+
+	COIN :: u64(100_000_000)
+	sbufA, sbufB: [22]byte
+	script_a := bb_script(0xE1, sbufA[:])
+	script_b := bb_script(0xE2, sbufB[:])
+	sh_a := hugin.scripthash(script_a)
+
+	h0, cb0_id := world_coinbase(t, &w, {}, script_a, 1)
+	h1, cb1_id := world_coinbase(t, &w, h0, script_a, 2)
+	cb2, _ := bb_tx(nil, {{50 * COIN, script_a}}, 3)
+	append(&w.tx_raws, cb2)
+	s1, _ := bb_tx({{prev = {cb0_id, 0}}}, {{20 * COIN, script_a}, {29 * COIN, script_b}})
+	append(&w.tx_raws, s1)
+	s2, s2_id := bb_tx({{prev = {cb1_id, 0}}}, {{49 * COIN, script_a}})
+	append(&w.tx_raws, s2)
+	blk2, h2 := bb_block(h1, {cb2, s1, s2}, 3)
+	append(&w.blocks, blk2)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	h3, _ := world_coinbase(t, &w, h2, script_b, 4)
+	h4, _ := world_coinbase(t, &w, h3, script_b, 5)
+	_, _ = world_coinbase(t, &w, h4, script_b, 6)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	Seen :: struct {
+		rows:      []hugin.Resolved_History_Entry,
+		pos:       u32,
+		branch:    [][32]u8,
+		stored:    int,
+		tier_from: u32,
+	}
+	look :: proc(t: ^testing.T, cfg: hugin.Config, sh: [32]u8, txid: [32]u8) -> (s: Seen) {
+		idx, oerr := hugin.index_open(cfg)
+		testing.expect_value(t, oerr, nil)
+		if oerr != nil {return}
+		defer hugin.index_close(idx)
+		err: hugin.Error
+		found: bool
+		s.rows, err = hugin.query_history_resolved(idx, sh, 0, -1, context.temp_allocator)
+		testing.expect_value(t, err, nil)
+		_, s.pos, s.branch, found, err = hugin.query_merkle(idx, txid, context.temp_allocator)
+		testing.expect_value(t, err, nil)
+		testing.expect(t, found, "the transaction was not found")
+		s.tier_from = max(u32)
+		if idx.recent != nil && len(idx.recent.blocks) > 0 {
+			s.tier_from = idx.recent.blocks[0].height
+		}
+		for h in 0 ..< len(idx.chain) {
+			if _, ok := hugin.txid_store_count(idx.txids, u32(h), idx.chain[h].hash); ok {
+				s.stored += 1
+				testing.expectf(t, u32(h) < s.tier_from, "height %d is in the recent tier but has a stored record", h)
+			}
+		}
+		return
+	}
+
+	before := look(t, w.cfg, sh_a, s2_id)
+	testing.expect_value(t, before.stored, 0)
+	testing.expectf(t, before.tier_from != max(u32) && before.tier_from >= 3, "the fixture should have promoted block 2 (tier starts at %d)", before.tier_from)
+
+	one := w.cfg
+	one.workers = 1 // a lone worker must do all of it
+	stats, berr := hugin.txid_backfill_run(one)
+	testing.expect_value(t, berr, nil)
+	testing.expect_value(t, stats.stored, int(before.tier_from))
+	testing.expect_value(t, stats.present, 0)
+	testing.expect_value(t, stats.failed, 0)
+
+	after := look(t, w.cfg, sh_a, s2_id)
+	testing.expect_value(t, after.stored, int(before.tier_from))
+	testing.expect_value(t, after.pos, before.pos)
+	testing.expect_value(t, len(after.rows), len(before.rows))
+	if len(after.rows) == len(before.rows) {
+		for r, i in after.rows {
+			testing.expectf(t, r == before.rows[i], "history row %d differs after the backfill", i)
+		}
+	}
+	testing.expect_value(t, len(after.branch), len(before.branch))
+	if len(after.branch) == len(before.branch) {
+		for n, i in after.branch {
+			testing.expectf(t, n == before.branch[i], "merkle branch node %d differs after the backfill", i)
+		}
+	}
+
+	again, aerr := hugin.txid_backfill_run(w.cfg)
+	testing.expect_value(t, aerr, nil)
+	testing.expect_value(t, again.stored, 0)
+	testing.expect_value(t, again.present, int(before.tier_from))
+
+	// A stopped run does nothing and says what is left.
+	stop := true
+	os.remove(fmt.tprintf("%s/%s", w.index_dir, hugin.TXID_DAT_NAME))
+	os.remove(fmt.tprintf("%s/%s", w.index_dir, hugin.TXID_IDX_NAME))
+	stopped, serr := hugin.txid_backfill_run(w.cfg, &stop)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, stopped.stored, 0)
+	testing.expect_value(t, stopped.pending, int(before.tier_from))
 }

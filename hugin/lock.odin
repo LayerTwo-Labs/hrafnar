@@ -72,3 +72,23 @@ index_lock_release :: proc(lock: ^Index_Lock) {
 		lock.fd = -1
 	}
 }
+
+// file_lock_exclusive takes flock(2) on an open file, waiting for it;
+// file_unlock gives it back. The lock excludes other open file
+// descriptions — other processes, or another open of the same file in
+// this one — and not threads sharing this one, which need a mutex of
+// their own.
+file_lock_exclusive :: proc(f: ^os.File) -> (err: Error) {
+	for {
+		if flock(c.int(os.fd(f)), LOCK_EX) == 0 {
+			return nil
+		}
+		if posix.errno() != .EINTR {
+			return os.Error(os.General_Error.Invalid_File)
+		}
+	}
+}
+
+file_unlock :: proc(f: ^os.File) {
+	flock(c.int(os.fd(f)), LOCK_UN)
+}

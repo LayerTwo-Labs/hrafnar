@@ -354,7 +354,8 @@ want it.
 writer is allowed at a time — the daemon, or a one-shot `index` / `catchup` — because two
 of them delete each other's uncommitted files. Stop the daemon before running `catchup`
 by hand or from cron. Query commands (`balance`, `history`, `tx`, …) never take the lock
-and never modify the index, so they are always safe beside a running daemon.
+and never modify the index, so they are always safe beside a running daemon; so is
+`backfill-txids`, which writes only the stored transaction ids.
 
 **`hrafnar index` refuses with `Bad_Config` and "an index already exists".** A bulk build
 only starts in an empty index directory; it will not overwrite one. Use `catchup` (or the
@@ -714,7 +715,8 @@ mainnet's 1.2 billion transactions (not yet measured there). With them, a merkle
 or a history lookup for a block that is not in memory costs tens of microseconds and
 reads no block; without them it reads the block and, for a proof, hashes all of it.
 An index built before this existed keeps working as it is: blocks indexed from then on
-are stored, older ones are read as before, and only a rebuild stores them all. Every
+are stored and older ones are read as before, until `hrafnar backfill-txids` stores
+them (below). Every
 record is checksummed and tied to its block's hash, and a proof built from it is
 compared with the header's merkle root, so a damaged store is noticed, reported, and
 bypassed rather than believed.
@@ -736,6 +738,14 @@ is tight.
 
 **One-shot commands:** `hrafnar index` runs just the bulk build (no serving);
 `hrafnar catchup` runs one catch-up cycle — useful from cron instead of a daemon.
+
+`hrafnar backfill-txids` stores the transaction ids of every block that has none on
+disk yet: an index built before they were stored, or while `txids = off`. It reads and
+hashes each such block once, checks it against its header's merkle root, and writes
+its record. It takes no writer lock and can run while the daemon serves — `--workers N`
+limits how many cores it takes from it. It can be interrupted and run again; it only
+does what is missing. A daemon that was started when the index had no stored ids at
+all begins using them at the next block.
 
 ## Running against eCash
 
