@@ -8,6 +8,10 @@
 # is a HARD minimum, not a preference — the ARM CRC32C intrinsics and the
 # current runtime.default_temp_allocator_init signature both landed in it,
 # so older compilers fail to build rather than degrade.
+#
+# The release's archives are fetched by name pattern, not by a URL built
+# from the tag: the file names do not always end in the tag alone
+# (dev-2026-12a's end in "-dev-2026-12a-christmas").
 
 name: build
 
@@ -19,7 +23,7 @@ on:
   workflow_dispatch:
 
 env:
-  ODIN_VERSION: dev-2026-08
+  ODIN_VERSION: dev-2026-12a
 
 jobs:
   test:
@@ -28,9 +32,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Odin
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL -o odin.tar.gz \
-            "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/odin-linux-amd64-${ODIN_VERSION}.tar.gz"
+          gh release download "$ODIN_VERSION" --repo odin-lang/Odin \
+            --pattern "odin-linux-amd64-${ODIN_VERSION}*.tar.gz" --output odin.tar.gz
           mkdir -p "$HOME/odin"
           tar -xzf odin.tar.gz -C "$HOME/odin"
           # The archive layout has shifted between releases; find the binary
@@ -67,9 +73,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Odin
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL -o odin.tar.gz \
-            "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/${{ matrix.asset }}-${ODIN_VERSION}.tar.gz"
+          gh release download "$ODIN_VERSION" --repo odin-lang/Odin \
+            --pattern "${{ matrix.asset }}-${ODIN_VERSION}*.tar.gz" --output odin.tar.gz
           mkdir -p "$HOME/odin"
           tar -xzf odin.tar.gz -C "$HOME/odin"
           ODIN_DIR=$(dirname "$(find "$HOME/odin" -name odin -type f | head -1)")

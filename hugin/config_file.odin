@@ -164,7 +164,10 @@ config_file_load :: proc(
 		}
 		value := strings.trim_space(raw_value)
 		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') {
-			if unquoted, _, uok := strconv.unquote_string(value, context.temp_allocator); uok {
+			// The third result is a bool up to Odin dev-2026-12 and an
+			// error value from dev-2026-12a on; both are accepted.
+			unquoted, _, status := strconv.unquote_string(value, context.temp_allocator)
+			if unquote_succeeded(status) {
 				value = unquoted
 			}
 		}
@@ -280,4 +283,13 @@ parse_config_uint :: proc(value: string) -> (out: int, err: Error) {
 		return -1, Usage_Error.Bad_Config
 	}
 	return int(v), nil
+}
+
+@(private = "file")
+unquote_succeeded :: proc(status: $T) -> bool {
+	when T == bool {
+		return status
+	} else {
+		return status == nil
+	}
 }
