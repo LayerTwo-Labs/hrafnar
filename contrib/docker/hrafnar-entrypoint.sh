@@ -11,21 +11,44 @@ set -eu
 
 CONFIG="$HOME/.hrafnar/hrafnar.config"
 DEFAULT_CONFIG="/usr/local/share/hrafnar-docker/hrafnar.config"
+# Messages name the file as ~/.hrafnar/hrafnar.config: that is right both in
+# here and on the host, where the directory is the one HRAFNAR_DATA names.
+SHOWN="~/.hrafnar/hrafnar.config (HRAFNAR_DATA on the host)"
+
+compact_is_on() {
+    grep -Eq '^[[:space:]]*compact[[:space:]]*=[[:space:]]*on' "$CONFIG"
+}
+
 if [ ! -e "$CONFIG" ]; then
-    cp "$DEFAULT_CONFIG" "$CONFIG"
     if [ "${COMPACT:-0}" = "1" ]; then
         # A compact index is chosen before the index is built, so it goes
         # into the config as it is first written.
-        printf '\n; From COMPACT=1 in .env, when this file was first written.\ncompact = on\n' >> "$CONFIG"
-        echo "hrafnar: wrote the default $CONFIG, with compact = on"
+        sed 's/^;compact = on$/compact = on/' "$DEFAULT_CONFIG" > "$CONFIG"
+        if ! compact_is_on; then
+            echo "hrafnar: could not turn compact on in the default config" >&2
+            exit 1
+        fi
     else
-        echo "hrafnar: wrote the default $CONFIG"
+        cp "$DEFAULT_CONFIG" "$CONFIG"
     fi
-elif [ "${COMPACT:-0}" = "1" ] && ! grep -Eq '^[[:space:]]*compact[[:space:]]*=[[:space:]]*on' "$CONFIG"; then
-    # An existing config is the operator's; it is not edited here.
-    echo "hrafnar: COMPACT=1 is set, but $CONFIG exists and does not say compact = on."
-    echo "hrafnar: COMPACT only applies when the config is first written. To build a"
-    echo "hrafnar: compact index, add 'compact = on' to it before the index is built."
+    echo "hrafnar: wrote the default $SHOWN"
+fi
+
+# Say which index this will be, every start: it cannot be changed once the
+# index is built, and the build is hours away while the node syncs.
+if compact_is_on; then
+    echo "hrafnar: index mode: COMPACT"
+else
+    echo "hrafnar: index mode: FULL (about 0.7x the block files on disk)"
+    if [ "${COMPACT:-0}" = "1" ]; then
+        # An existing config is the operator's; it is not edited here.
+        echo "hrafnar: COMPACT=1 is set in .env, but the config already existed and is not"
+        echo "hrafnar: changed. For a compact index, before the index is built, run on the host:"
+        echo "hrafnar:   echo 'compact = on' >> \"\$HRAFNAR_DATA/hrafnar.config\" && docker compose restart hrafnar"
+    else
+        echo "hrafnar: for a compact index instead, add 'compact = on' to $SHOWN"
+        echo "hrafnar: before the index is built, then: docker compose restart hrafnar"
+    fi
 fi
 
 if [ "${WAIT_FOR_SYNC:-1}" != "0" ]; then

@@ -6,7 +6,7 @@ set -eu
 CONF="$HOME/.ecash/ecash.conf"
 if [ ! -e "$CONF" ]; then
     cp /usr/local/share/hrafnar-docker/ecash.conf "$CONF"
-    echo "node: wrote the default $CONF"
+    echo "node: wrote the default ~/.ecash/ecash.conf (ECASH_DATA on the host)"
 fi
 
 # The log is ~/.ecash/debug.log; the console would only repeat it.

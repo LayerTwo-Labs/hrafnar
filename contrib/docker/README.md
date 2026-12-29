@@ -14,13 +14,19 @@ this way. Treat the first run as the test.
 cd contrib/docker
 cp .env.example .env
 # edit .env: ECASH_DATA and HRAFNAR_DATA (two directories on fast storage),
-# and PUID/PGID (the user that owns them: `id -u`, `id -g`)
+# PUID/PGID (the user that owns them: `id -u`, `id -g`), and COMPACT —
+# set COMPACT=1 now if the disk is under 2 TB (see "Disk space" below)
 
 mkdir -p ~/.ecash ~/.hrafnar        # or wherever .env points
 
 docker compose up -d --build
 docker compose logs -f hrafnar
 ```
+
+hrafnar's first log lines say which index it will build (`index mode: FULL` or `COMPACT`);
+check that it is the one you meant, since it cannot be changed once built. Its messages name
+files as the containers see them, under `~`: `~/.hrafnar` is `$HRAFNAR_DATA` on the host and
+`~/.ecash` is `$ECASH_DATA`. There is no `/home/hrafnar` on the host.
 
 hrafnar waits until the node reports its initial sync finished, then builds its index — a
 one-time job that takes a while — and starts serving. The node's own log is
@@ -66,8 +72,14 @@ first query for an address is slower, because its history is checked against the
 files; later ones are answered from memory. On a disk under 2 TB, use it.
 
 It has to be chosen before the index is built. `COMPACT=1` takes effect when
-`hrafnar.config` is first written; if the file already exists, add `compact = on` to it
-yourself. Since hrafnar waits for the node to sync before building, there is time to do
+`hrafnar.config` is first written. If the file already exists it is left alone, and
+hrafnar's log says so; turn it on yourself:
+
+```sh
+echo 'compact = on' >> "$HRAFNAR_DATA/hrafnar.config"    # the directory from .env
+docker compose restart hrafnar
+```
+ Since hrafnar waits for the node to sync before building, there is time to do
 either. Changing it afterwards means deleting `$HRAFNAR_DATA/index` and building again.
 
 ## Network and firewall
