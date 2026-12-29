@@ -1,0 +1,58 @@
+# An eCash mainnet node and hrafnar on one Linux host.
+#
+#   cp .env.example .env      # then set the two data paths
+#   docker compose up -d --build
+#
+# Inside both containers the node's directory is ~/.ecash and hrafnar's is
+# ~/.hrafnar (home is /home/hrafnar), config files included, so every
+# command works as it would outside Docker.
+#
+# Host networking: both containers use the host's network directly, so
+# there is no port publishing and no proxy between a client and hrafnar,
+# and the node's RPC on 127.0.0.1 is reachable by hrafnar and by nothing
+# outside the machine. The host's firewall decides what is open.
+
+x-common: &common
+  build: .
+  image: hrafnar-ecash:local
+  network_mode: host
+  init: true
+  restart: unless-stopped
+  user: "${PUID:-1000}:${PGID:-1000}"
+
+services:
+  node:
+    <<: *common
+    command: ["node-entrypoint.sh"]
+    volumes:
+      - "${ECASH_DATA:?set ECASH_DATA in .env}:/home/hrafnar/.ecash"
+    # Flushing the chainstate on shutdown takes a while; killing it early
+    # costs a long recheck on the next start.
+    stop_grace_period: 10m
+    healthcheck:
+      test: ["CMD", "bitcoin-cli", "getblockcount"]
+      interval: 60s
+      timeout: 20s
+      start_period: 10m
+      retries: 5
+
+  hrafnar:
+    <<: *common
+    depends_on:
+      - node
+    command: ["hrafnar-entrypoint.sh"]
+    environment:
+      # 0 starts hrafnar without waiting for the node to finish syncing.
+      WAIT_FOR_SYNC: "${WAIT_FOR_SYNC:-1}"
+      # 1 writes `compact = on` into hrafnar.config when it is first created.
+      COMPACT: "${COMPACT:-0}"
+    volumes:
+      # The node's directory, read-only: block files and the RPC cookie.
+      - "${ECASH_DATA:?set ECASH_DATA in .env}:/home/hrafnar/.ecash:ro"
+      - "${HRAFNAR_DATA:?set HRAFNAR_DATA in .env}:/home/hrafnar/.hrafnar"
+    stop_grace_period: 2m
+    ulimits:
+      # One descriptor per open run file; the usual 1024 is far too low.
+      nofile:
+        soft: 1048576
+        hard: 1048576
