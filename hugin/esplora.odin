@@ -856,10 +856,21 @@ ea_addr_txs :: proc(
 	string,
 	string,
 ) {
-	// No history guard here. The page is bounded now: this walks rows (cheap)
-	// and resolves txids only for the <=25 transactions it emits, so a busy
-	// address costs a page, not its whole history. The summary and utxo
-	// endpoints keep the guard — both still resolve every entry.
+	// No history guard on an exact index. The page is bounded there: this
+	// walks rows (cheap) and resolves txids only for the <=25 transactions
+	// it emits, so a busy address costs a page, not its whole history. The
+	// summary and utxo endpoints keep the guard — both still resolve every
+	// entry.
+	//
+	// A compact index has no rows it can walk without checking each against
+	// its block, so a page there costs the whole history, and without the
+	// guard one request for an address with millions of rows kept a worker
+	// busy for hours.
+	if ctx.idx.compact {
+		if gcode, gmsg := ea_guard(ctx, sh); gcode != 0 {
+			return ea_text(gcode, gmsg, allocator)
+		}
+	}
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_byte(&b, '[')
 	first := true
@@ -1018,14 +1029,14 @@ ea_history_rows :: proc(idx: ^Index, sh: [32]u8, from_height: u32 = 0) -> (entri
 // ea_guard mirrors the Electrum history guard: an address with more
 // history rows than the limit is refused where the answer would list or
 // read all of them — its unspent outputs on any index, its totals on a
-// compact one. Paged transaction listings are bounded by the page and
-// never refused.
+// compact one. Paged transaction listings are bounded by the page on an
+// exact index and never refused there; on a compact one they are.
 @(private = "file")
 ea_guard :: proc(ctx: ^Electrum_Ctx, sh: [32]u8) -> (status: int, msg: string) {
 	if ctx.max_history <= 0 {
 		return 0, ""
 	}
-	n, herr := query_history_count(ctx.idx, sh)
+	n, herr := query_history_count(ctx.idx, sh, ctx.max_history)
 	if herr != nil {
 		return 500, fmt.tprintf("%v", herr)
 	}
@@ -1034,8 +1045,7 @@ ea_guard :: proc(ctx: ^Electrum_Ctx, sh: [32]u8) -> (status: int, msg: string) {
 			// The old wording suggested switching to an exact index, which
 			// is no help to someone already running one — the summary walks
 			// the whole history in either mode.
-			"address history too large for this server (%d entries, limit %d); raise electrum_max_history to serve it",
-			n,
+			"address history too large for this server (more than %d entries); raise electrum_max_history to serve it",
 			ctx.max_history,
 		)
 	}

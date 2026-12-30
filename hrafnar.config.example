@@ -113,10 +113,11 @@ network = mainnet
 ;electrum_banner = my hrafnar server
 ;electrum_max_history = 5000   ; refuse history and unspent listings for a
                                ; script with more rows than this, on both
-                               ; protocols (balance queries and paged
-                               ; esplora listings are never capped; nor
-                               ; are an exact index's esplora address
-                               ; totals). Zero means no limit.
+                               ; protocols. An exact index never caps
+                               ; balances, address totals or paged esplora
+                               ; listings. A compact index caps those too:
+                               ; each costs the whole history there, a
+                               ; block read per row. Zero means no limit.
 
 ; --- esplora HTTP API ---------------------------------------------------
 ; Blockstream-esplora-compatible REST API: decoded transactions, address

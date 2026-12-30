@@ -319,7 +319,16 @@ c_history_snapshot :: proc(idx: ^Index, sh: [32]u8) -> (snap: ^Compact_History, 
 
 	fresh := make([dynamic]Resolved_History_Entry, context.temp_allocator)
 	fresh_spent := make([dynamic][SPENDS_KEY_LEN]byte, context.temp_allocator)
-	c_history_verify(idx, sh, cands[:], -1, &fresh, &fresh_spent) or_return
+	// The slow part, and the only part that needs nothing but the main
+	// body: done without the mempool lock where that is allowed (slow.odin).
+	released := len(cands) >= SLOW_MIN_CANDIDATES && slow_work_begin()
+	verr := c_history_verify(idx, sh, cands[:], -1, &fresh, &fresh_spent)
+	if released {
+		slow_work_end()
+	}
+	if verr != nil {
+		return nil, false, verr
+	}
 	next := compact_history_extend(
 		held,
 		fresh[:],
@@ -330,9 +339,17 @@ c_history_snapshot :: proc(idx: ^Index, sh: [32]u8) -> (snap: ^Compact_History, 
 		idx.allocator if idx.compact_histories == nil else idx.compact_histories.allocator,
 	)
 	if next == nil {
+		if released {
+			return nil, false, Usage_Error.Deferred
+		}
 		return nil, false, nil
 	}
 	compact_history_put(idx.compact_histories, sh, next)
+	if released {
+		// The request starts again; what was verified is in the cache.
+		compact_history_release(next)
+		return nil, false, Usage_Error.Deferred
+	}
 	return next, true, nil
 }
 
@@ -521,10 +538,14 @@ c_spends_lookup :: proc(
 // query_history_count bounds guard checks without resolving anything:
 // exact indexes count rows; compact indexes count unverified prefix
 // candidates (an upper bound, which is what a guard wants).
-query_history_count :: proc(idx: ^Index, sh: [32]u8) -> (count: int, err: Error) {
+//
+// With a limit (>= 0) the count stops at limit + 1: a guard only asks
+// whether there are more, and an address with ten million rows would
+// otherwise cost ten million rows to refuse.
+query_history_count :: proc(idx: ^Index, sh: [32]u8, limit: int = -1) -> (count: int, err: Error) {
 	sh := sh
 	if !idx.compact {
-		entries := query_history(idx, sh, 0, -1, context.temp_allocator) or_return
+		entries := query_history(idx, sh, 0, limit + 1 if limit >= 0 else -1, context.temp_allocator) or_return
 		return len(entries), nil
 	}
 	bucket := munin.bucket_of(sh[:], idx.db_history.cfg.bucket_bits) or_return
@@ -539,6 +560,9 @@ query_history_count :: proc(idx: ^Index, sh: [32]u8) -> (count: int, err: Error)
 			break
 		}
 		count += 1
+		if limit >= 0 && count > limit {
+			return count, nil
+		}
 		munin.iter_next(it) or_return
 	}
 	if idx.recent != nil {
@@ -555,6 +579,9 @@ query_history_count :: proc(idx: ^Index, sh: [32]u8) -> (count: int, err: Error)
 				break
 			}
 			count += 1
+			if limit >= 0 && count > limit {
+				return count, nil
+			}
 			munin.iter_next(&tit) or_return
 		}
 	}

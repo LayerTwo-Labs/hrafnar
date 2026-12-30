@@ -468,6 +468,29 @@ a lone request gains nothing from a hand-over, while a thread serving many conne
 not stall them. Calls to the node and building a block's cache entry are refused outright and
 always run on a worker. Subscriptions and compact indexes never take this path.
 
+### 6.2 Slow work and the mempool lock
+
+A request on a worker holds the mempool's read lock from before it picks up the index
+generation until it is answered: `index_publish` swaps the generation and prunes the mempool
+under the write lock, and that is what keeps the pair a request sees consistent. The lock's
+writers (the mempool sync every couple of seconds, a new block) wait for readers, and readers
+that arrive after a writer wait for the writer. So a request that holds the lock for long
+stops every other request for as long as it runs.
+
+Verifying a compact index's candidates is the one thing a request does that is long: a block
+read per row, tens of seconds for a few thousand rows on a full chain. It depends on the main
+body alone and its result is kept in a cache that checks itself against the chain
+(`compact_history.odin`). So `c_history_snapshot` gives the lock up for the verification
+(`slow.odin`), puts the result in the cache, takes the lock again and fails with `Deferred`;
+the worker throws the attempt away and runs the request again from the top, with the lock, a
+generation picked up under it, and the verification already done. Nothing is answered from
+state read on either side of the gap. A batch is rerun once per cold address in it; after 64
+reruns a request keeps the lock. Code on an I/O thread never gives the lock up.
+
+What one request may verify is bounded separately, by `electrum_max_history`: on a compact
+index every address query passes the guard, balances and paged listings included, and the
+count the guard makes stops one past the limit.
+
 ---
 
 ## 7. Build order

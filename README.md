@@ -312,7 +312,10 @@ Requests from different clients run concurrently on a worker pool — one
 client's slow query never blocks another's — and scripthash queries on
 extremely deep addresses (exchange-scale, beyond `electrum_max_history`,
 default 5000 rows) are refused cheaply to keep the server responsive for
-everyone. Balance queries are never capped.
+everyone. On the default exact index balance queries are never capped. A
+compact index has to check every row against its block before it can count
+it, so there a balance is bounded like the history: refused past the limit,
+never summed over part of the rows.
 
 hrafnar itself never speaks TLS. Wallets that allow plain `tcp://` (BDK
 apps, Sparrow, Electrum) connect directly. Wallets that require SSL
@@ -690,7 +693,8 @@ network = mainnet                     ; mainnet|testnet3|signet|regtest|ecash|ec
 ;electrum = off                       ; Electrum serving is ON by default; off disables
 ;electrum_bind = 127.0.0.1:50001
 ;electrum_banner = my hrafnar server
-;electrum_max_history = 5000          ; refuse listings for scripts with more rows; 0 = no limit
+;electrum_max_history = 5000          ; refuse listings for scripts with more rows (on a compact
+                                     ; index: balances and paged listings too); 0 = no limit
 ;esplora = on                         ; esplora-compatible HTTP API (default off)
 ;esplora_bind = 127.0.0.1:3000
 ;query_workers = 8                    ; query threads (default: half the cores, min 4)
@@ -733,8 +737,14 @@ roughly 0.3x the datadir (~210 GB for mainnet, vs ~495 exact); build scratch is
 unchanged. The first query for an address pays for reading its transactions out of the
 blocks — milliseconds for a few hundred history entries, longer for deep addresses —
 after which the daemon remembers the verified history (up to 128 MB of them) and only
-verifies what new blocks add. The default exact index is the right choice unless disk
-is tight.
+verifies what new blocks add. On a full chain that first query is slow for a busy
+address: measured on eCash mainnet, 14 to 45 seconds for addresses with a few thousand
+rows. It occupies one query worker for that long; the verification is done without the
+lock other requests need. Addresses
+past `electrum_max_history` rows are refused on a compact index for every kind of
+address query, balances included, because each would cost the whole history. The
+default exact index answers a balance for any address and is the right choice unless
+disk is tight.
 
 **One-shot commands:** `hrafnar index` runs just the bulk build (no serving);
 `hrafnar catchup` runs one catch-up cycle — useful from cron instead of a daemon.

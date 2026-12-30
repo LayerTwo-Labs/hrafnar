@@ -743,6 +743,16 @@ e_dispatch :: proc(
 		if !ok {
 			return "", -32602, "bad scripthash"
 		}
+		// An exact index sums rows and remembers the total: any address
+		// is cheap. A compact index has to check every row against its
+		// block before it can count it, so a balance there costs what the
+		// history does and is bounded the same way — refused, never
+		// summed over part of the rows.
+		if idx.compact {
+			if gcode, gmsg := e_history_guard(ctx, sh); gcode != 0 {
+				return "", gcode, gmsg
+			}
+		}
 		confirmed, berr := query_balance(idx, sh)
 		if berr != nil {
 			return "", 1, fmt.tprintf("%v", berr)
@@ -1472,6 +1482,7 @@ e_worker_main :: proc(t: ^thread.Thread) {
 		rec.ctx = nil
 		rec.active = true
 		if libc.setjmp(&rec.jb) != 0 {
+			slow_disarm()
 			if rec.ctx != nil && rec.ctx.mp_locked && pool.mp != nil {
 				sync.rw_mutex_shared_unlock(&pool.mp.lock)
 				rec.ctx.mp_locked = false
@@ -1496,20 +1507,31 @@ e_worker_main :: proc(t: ^thread.Thread) {
 				mp = pool.mp,
 			}
 			rec.ctx = &ctx
-			if pool.mp != nil {
-				sync.rw_mutex_shared_lock(&pool.mp.lock)
-				ctx.mp_locked = true
+			status: string
+			empty: bool
+			serr: Error
+			// Run again for as long as the attempt gave the mempool lock
+			// up for slow work (slow.odin); likewise below.
+			for attempt := 0;; attempt += 1 {
+				slow_arm((^Electrum_Ctx)(rawptr(&ctx)), attempt < SLOW_MAX_RERUNS) // disarmed below, before ctx goes
+				if pool.mp != nil {
+					sync.rw_mutex_shared_lock(&pool.mp.lock)
+					ctx.mp_locked = true
+				}
+				idx := index_slot_get(pool.slot)
+				rec.idx = idx
+				ctx.idx = idx
+				status, empty, serr = electrum_status(&ctx, job.sh)
+				if ctx.mp_locked {
+					sync.rw_mutex_shared_unlock(&pool.mp.lock)
+					ctx.mp_locked = false
+				}
+				index_release(idx)
+				rec.idx = nil
+				if !slow_disarm() {
+					break
+				}
 			}
-			idx := index_slot_get(pool.slot)
-			rec.idx = idx
-			ctx.idx = idx
-			status, empty, serr := electrum_status(&ctx, job.sh)
-			if ctx.mp_locked {
-				sync.rw_mutex_shared_unlock(&pool.mp.lock)
-				ctx.mp_locked = false
-			}
-			index_release(idx)
-			rec.idx = nil
 			rec.active = false
 			d := E_Done {
 				status_job = true,
@@ -1536,20 +1558,29 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			// Mempool lock FIRST, then the index generation: index_publish
 			// swaps the generation and prunes the mempool under the write
 			// lock, so this order is what makes the pair consistent.
-			if pool.mp != nil {
-				sync.rw_mutex_shared_lock(&pool.mp.lock)
-				ctx.mp_locked = true
+			st: int
+			ct, resp: string
+			for attempt := 0;; attempt += 1 {
+				slow_arm((^Electrum_Ctx)(rawptr(&ctx)), attempt < SLOW_MAX_RERUNS) // disarmed below, before ctx goes
+				if pool.mp != nil {
+					sync.rw_mutex_shared_lock(&pool.mp.lock)
+					ctx.mp_locked = true
+				}
+				idx := index_slot_get(pool.slot)
+				rec.idx = idx
+				ctx.idx = idx
+				st, ct, resp = esplora_handle(&ctx, job.http_method, job.line, job.http_body, pool.allocator)
+				if ctx.mp_locked {
+					sync.rw_mutex_shared_unlock(&pool.mp.lock)
+					ctx.mp_locked = false
+				}
+				index_release(idx)
+				rec.idx = nil
+				if !slow_disarm() {
+					break
+				}
+				delete(resp, pool.allocator)
 			}
-			idx := index_slot_get(pool.slot)
-			rec.idx = idx
-			ctx.idx = idx
-			st, ct, resp := esplora_handle(&ctx, job.http_method, job.line, job.http_body, pool.allocator)
-			if ctx.mp_locked {
-				sync.rw_mutex_shared_unlock(&pool.mp.lock)
-				ctx.mp_locked = false
-			}
-			index_release(idx)
-			rec.idx = nil
 			rec.active = false
 			delete(job.line, pool.allocator)
 			delete(job.http_method, pool.allocator)
@@ -1567,19 +1598,26 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			rec.ctx = &ctx
 			buf: [1024]byte
 			if line := unix_read_request(job.unix_fd, buf[:]); line != "" {
-				if pool.mp != nil {
-					sync.rw_mutex_shared_lock(&pool.mp.lock)
-					ctx.mp_locked = true
+				response: string
+				for attempt := 0;; attempt += 1 {
+					slow_arm((^Electrum_Ctx)(rawptr(&ctx)), attempt < SLOW_MAX_RERUNS) // disarmed below, before ctx goes
+					if pool.mp != nil {
+						sync.rw_mutex_shared_lock(&pool.mp.lock)
+						ctx.mp_locked = true
+					}
+					idx := index_slot_get(pool.slot)
+					rec.idx = idx
+					response = serve_request(idx, pool.mp, line, context.temp_allocator)
+					if ctx.mp_locked {
+						sync.rw_mutex_shared_unlock(&pool.mp.lock)
+						ctx.mp_locked = false
+					}
+					index_release(idx)
+					rec.idx = nil
+					if !slow_disarm() {
+						break
+					}
 				}
-				idx := index_slot_get(pool.slot)
-				rec.idx = idx
-				response := serve_request(idx, pool.mp, line, context.temp_allocator)
-				if ctx.mp_locked {
-					sync.rw_mutex_shared_unlock(&pool.mp.lock)
-					ctx.mp_locked = false
-				}
-				index_release(idx)
-				rec.idx = nil
 				unix_send_response(job.unix_fd, response)
 			}
 			rec.active = false
@@ -1596,20 +1634,35 @@ e_worker_main :: proc(t: ^thread.Thread) {
 			actions := make([dynamic]E_Sub_Action, pool.allocator)
 			rec.ctx = &ctx
 			// Mempool lock first, then the generation (see index_publish).
-			if pool.mp != nil {
-				sync.rw_mutex_shared_lock(&pool.mp.lock)
-				ctx.mp_locked = true
+			resp: string
+			for attempt := 0;; attempt += 1 {
+				slow_arm((^Electrum_Ctx)(rawptr(&ctx)), attempt < SLOW_MAX_RERUNS) // disarmed below, before ctx goes
+				if pool.mp != nil {
+					sync.rw_mutex_shared_lock(&pool.mp.lock)
+					ctx.mp_locked = true
+				}
+				idx := index_slot_get(pool.slot)
+				rec.idx = idx
+				ctx.idx = idx
+				resp = electrum_handle(&ctx, job.line, pool.allocator, &actions)
+				if ctx.mp_locked {
+					sync.rw_mutex_shared_unlock(&pool.mp.lock)
+					ctx.mp_locked = false
+				}
+				index_release(idx)
+				rec.idx = nil
+				if !slow_disarm() {
+					break
+				}
+				// Abandoned: nothing of this attempt is kept, and the next
+				// one reads the state afresh.
+				delete(resp, pool.allocator)
+				for a in actions {
+					delete(a.status, pool.allocator)
+				}
+				clear(&actions)
+				ctx.epoch = sync.atomic_load(&pool.epoch)
 			}
-			idx := index_slot_get(pool.slot)
-			rec.idx = idx
-			ctx.idx = idx
-			resp := electrum_handle(&ctx, job.line, pool.allocator, &actions)
-			if ctx.mp_locked {
-				sync.rw_mutex_shared_unlock(&pool.mp.lock)
-				ctx.mp_locked = false
-			}
-			index_release(idx)
-			rec.idx = nil
 			rec.active = false
 			delete(job.line, pool.allocator)
 
@@ -1962,16 +2015,12 @@ e_history_guard :: proc(ctx: ^Electrum_Ctx, sh: [32]u8) -> (ecode: int, emsg: st
 	if ctx.max_history <= 0 {
 		return 0, ""
 	}
-	n, herr := query_history_count(ctx.idx, sh)
+	n, herr := query_history_count(ctx.idx, sh, ctx.max_history)
 	if herr != nil {
 		return 1, fmt.tprintf("%v", herr)
 	}
 	if n > ctx.max_history {
-		return 1, fmt.tprintf(
-			"history too large: %d entries exceeds this server's limit of %d",
-			n,
-			ctx.max_history,
-		)
+		return 1, fmt.tprintf("history too large: more than this server's limit of %d entries", ctx.max_history)
 	}
 	return 0, ""
 }

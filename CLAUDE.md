@@ -94,6 +94,7 @@ hrafnar/
     txid_store.odin         every main-body block's txids on disk, with merkle nodes; self-validating
     txid_backfill.odin      fills that store in for an index built without it, beside a daemon
     inline.odin             work budget for requests answered on an I/O thread
+    slow.odin               giving up the mempool lock for slow verification, then rerunning the request
     jsonw.odin              direct JSON writers for hot response paths
     hex.odin                hex encoding, sixteen bytes at a time
     lock.odin               the single-writer lock on an index directory
