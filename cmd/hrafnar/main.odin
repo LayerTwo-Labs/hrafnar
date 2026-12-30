@@ -20,7 +20,7 @@ import "core:time"
 
 import hugin "../../hugin"
 
-VERSION :: "0.26.0 (2026-12-28.1)"
+VERSION :: "0.26.1 (2026-12-30.1)"
 
 COMMANDS_USAGE :: `hrafnar — Bitcoin address indexer
 
