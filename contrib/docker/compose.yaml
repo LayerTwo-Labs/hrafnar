@@ -56,3 +56,33 @@ services:
       nofile:
         soft: 1048576
         hard: 1048576
+
+  # Optional, off unless the "tls" profile is enabled (README, "TLS"):
+  # HTTPS on 443 for the esplora API and SSL on 50002 for Electrum, with a
+  # certificate for TLS_DOMAIN that Caddy obtains and renews by itself.
+  tls:
+    profiles: ["tls"]
+    build: ./tls
+    image: hrafnar-tls:local
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TLS_DOMAIN: "${TLS_DOMAIN:-}"
+    command:
+      - sh
+      - -c
+      - |
+        if [ -z "$$TLS_DOMAIN" ]; then
+          echo "tls: set TLS_DOMAIN in .env to the hostname that points at this machine" >&2
+          exit 1
+        fi
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    volumes:
+      # The certificate and its account key. Keep it: asking for a new
+      # certificate on every start runs into Let's Encrypt's rate limits.
+      - tls-data:/data
+      - tls-config:/config
+
+volumes:
+  tls-data:
+  tls-config:

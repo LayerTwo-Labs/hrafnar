@@ -1,0 +1,27 @@
+# TLS in front of hrafnar, for one hostname:
+#
+#   https://<TLS_DOMAIN>/        ->  hrafnar's esplora API   (127.0.0.1:3000)
+#   <TLS_DOMAIN>:50002  (SSL)    ->  hrafnar's Electrum port (127.0.0.1:50001)
+#
+# Caddy gets the certificate from Let's Encrypt and renews it by itself.
+# Both listeners use it. hrafnar itself never speaks TLS.
+{
+	layer4 {
+		:{$ELECTRUM_TLS_PORT:50002} {
+			route {
+				# A client that connects by IP address sends no server
+				# name; answer it with the same certificate.
+				tls {
+					connection_policy {
+						default_sni {$TLS_DOMAIN}
+					}
+				}
+				proxy {$ELECTRUM_UPSTREAM:127.0.0.1:50001}
+			}
+		}
+	}
+}
+
+{$TLS_DOMAIN} {
+	reverse_proxy {$ESPLORA_UPSTREAM:127.0.0.1:3000}
+}

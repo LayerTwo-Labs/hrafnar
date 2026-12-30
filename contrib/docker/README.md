@@ -4,9 +4,9 @@ Runs the eCash node and hrafnar as two containers from one image, on a Linux x86
 The node downloads and validates the chain; hrafnar reads the node's block files and serves
 Electrum (port 50001) and the Esplora REST API (port 3000).
 
-Not run yet: the compose file validates and the download, checksum and sync-wait steps were
-tested on their own, but the image has not been built and nobody has run a mainnet sync
-this way. Treat the first run as the test.
+The node and hrafnar services have been run this way on one mainnet host: sync, index
+build, serving and upgrades. The optional TLS front (below) has been tested outside Docker
+only; its image has not been built by us.
 
 ## Run
 
@@ -99,8 +99,70 @@ port publishing and no proxy in between. Two consequences:
 - The node's RPC (8532) and ZMQ (29000) are bound to 127.0.0.1 and must stay that way.
   Never open them in the firewall.
 
-Electrum and Esplora have no TLS. For wallets that require it, bind them to `127.0.0.1` in
-`$HRAFNAR_DATA/hrafnar.config` and put stunnel, nginx or Caddy in front on the host.
+hrafnar itself has no TLS. The next section adds it in front.
+
+## TLS (optional)
+
+A third container, Caddy, gives one hostname both of these with a Let's Encrypt
+certificate it obtains and renews by itself:
+
+| | |
+|---|---|
+| `https://your.host/` | the Esplora REST API (hrafnar's port 3000) |
+| `your.host:50002`, SSL | Electrum (hrafnar's port 50001) |
+
+What it needs:
+
+- A DNS record for the hostname that points **straight at this machine**. Behind
+  Cloudflare, set the record to "DNS only": its proxy carries web traffic on a fixed set
+  of ports and would not pass 50002 at all.
+- Ports 80, 443 and 50002 open. Let's Encrypt checks the hostname over 80 or 443, and 80
+  redirects to HTTPS afterwards.
+
+  ```sh
+  sudo ufw allow 80/tcp
+  sudo ufw allow 443/tcp
+  sudo ufw allow 50002/tcp
+  ```
+
+Then, in `.env`:
+
+```sh
+TLS_DOMAIN=your.host
+COMPOSE_PROFILES=tls
+```
+
+and start it:
+
+```sh
+docker compose up -d --build tls
+docker compose logs -f tls       # "certificate obtained successfully" within a minute
+```
+
+Check both from another machine:
+
+```sh
+curl https://your.host/blocks/tip/height
+printf '{"id":1,"method":"server.version","params":["check","1.4"]}\n' |
+  openssl s_client -quiet -connect your.host:50002 -servername your.host
+```
+
+Once that works, the plaintext ports no longer need to be public. Caddy reaches hrafnar on
+127.0.0.1, so they can be closed in the firewall with nothing else changed:
+
+```sh
+sudo ufw delete allow 3000/tcp
+sudo ufw delete allow 50001/tcp
+```
+
+Notes:
+
+- The certificate lives in the Docker volume `tls-data`. Keep it across upgrades: Let's
+  Encrypt limits how many certificates a hostname may be issued per week.
+- hrafnar sees every proxied client as 127.0.0.1.
+- Caddy is built with the third-party `caddy-l4` module, which is what lets it terminate
+  TLS for a plain TCP service. Both versions are pinned in `tls/Dockerfile`.
+- Without `COMPOSE_PROFILES=tls` the container is not started and nothing here applies.
 
 ## No passwords
 
