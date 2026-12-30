@@ -396,7 +396,7 @@ ea_tx_json :: proc(b: ^strings.Builder, ctx: ^Electrum_Ctx, raw: []byte, txid: [
 		strings.write_string(b, `,"scriptsig":"`)
 		e_hex_pub(b, inp.script)
 		strings.write_string(b, `","scriptsig_asm":"`)
-		ea_script_asm(b, inp.script)
+		esplora_script_asm(b, inp.script)
 		strings.write_byte(b, '"')
 		ea_witness_json(b, &tx, vin)
 		if !is_cb {
@@ -477,7 +477,7 @@ ea_spk_json :: proc(ctx: ^Electrum_Ctx, b: ^strings.Builder, spk: []byte, value:
 	strings.write_string(b, `{"scriptpubkey":"`)
 	e_hex_pub(b, spk)
 	strings.write_string(b, `","scriptpubkey_asm":"`)
-	ea_script_asm(b, spk)
+	esplora_script_asm(b, spk)
 	strings.write_string(b, `","scriptpubkey_type":"`)
 	strings.write_string(b, ea_script_type(spk))
 	strings.write_byte(b, '"')
@@ -1191,114 +1191,119 @@ ea_broadcast :: proc(ctx: ^Electrum_Ctx, body: string, allocator: runtime_Alloca
 // ---------------------------------------------------------------------------
 // Script asm rendering, esplora style: "OP_DUP OP_HASH160 OP_PUSHBYTES_20
 // <hex> OP_EQUALVERIFY OP_CHECKSIG".
+//
+// The text is the one electrs produces (rust-bitcoin's), opcode for
+// opcode, since clients of this API compare and parse it: every opcode
+// has its name there, a push is its opcode and then its bytes with no
+// length written out, and a script cut short ends in a marker. The table
+// used to name thirty-odd opcodes and print OP_UNKNOWN for the rest —
+// OP_2DROP and OP_NUMEQUAL among them, both in most coinbase scripts.
 
-@(private = "file")
-ea_script_asm :: proc(b: ^strings.Builder, script: []byte) {
+@(private = "file", rodata)
+OPCODE_NAMES := [256]string {
+	"OP_0", "OP_PUSHBYTES_1", "OP_PUSHBYTES_2", "OP_PUSHBYTES_3", // 0x00
+	"OP_PUSHBYTES_4", "OP_PUSHBYTES_5", "OP_PUSHBYTES_6", "OP_PUSHBYTES_7", // 0x04
+	"OP_PUSHBYTES_8", "OP_PUSHBYTES_9", "OP_PUSHBYTES_10", "OP_PUSHBYTES_11", // 0x08
+	"OP_PUSHBYTES_12", "OP_PUSHBYTES_13", "OP_PUSHBYTES_14", "OP_PUSHBYTES_15", // 0x0C
+	"OP_PUSHBYTES_16", "OP_PUSHBYTES_17", "OP_PUSHBYTES_18", "OP_PUSHBYTES_19", // 0x10
+	"OP_PUSHBYTES_20", "OP_PUSHBYTES_21", "OP_PUSHBYTES_22", "OP_PUSHBYTES_23", // 0x14
+	"OP_PUSHBYTES_24", "OP_PUSHBYTES_25", "OP_PUSHBYTES_26", "OP_PUSHBYTES_27", // 0x18
+	"OP_PUSHBYTES_28", "OP_PUSHBYTES_29", "OP_PUSHBYTES_30", "OP_PUSHBYTES_31", // 0x1C
+	"OP_PUSHBYTES_32", "OP_PUSHBYTES_33", "OP_PUSHBYTES_34", "OP_PUSHBYTES_35", // 0x20
+	"OP_PUSHBYTES_36", "OP_PUSHBYTES_37", "OP_PUSHBYTES_38", "OP_PUSHBYTES_39", // 0x24
+	"OP_PUSHBYTES_40", "OP_PUSHBYTES_41", "OP_PUSHBYTES_42", "OP_PUSHBYTES_43", // 0x28
+	"OP_PUSHBYTES_44", "OP_PUSHBYTES_45", "OP_PUSHBYTES_46", "OP_PUSHBYTES_47", // 0x2C
+	"OP_PUSHBYTES_48", "OP_PUSHBYTES_49", "OP_PUSHBYTES_50", "OP_PUSHBYTES_51", // 0x30
+	"OP_PUSHBYTES_52", "OP_PUSHBYTES_53", "OP_PUSHBYTES_54", "OP_PUSHBYTES_55", // 0x34
+	"OP_PUSHBYTES_56", "OP_PUSHBYTES_57", "OP_PUSHBYTES_58", "OP_PUSHBYTES_59", // 0x38
+	"OP_PUSHBYTES_60", "OP_PUSHBYTES_61", "OP_PUSHBYTES_62", "OP_PUSHBYTES_63", // 0x3C
+	"OP_PUSHBYTES_64", "OP_PUSHBYTES_65", "OP_PUSHBYTES_66", "OP_PUSHBYTES_67", // 0x40
+	"OP_PUSHBYTES_68", "OP_PUSHBYTES_69", "OP_PUSHBYTES_70", "OP_PUSHBYTES_71", // 0x44
+	"OP_PUSHBYTES_72", "OP_PUSHBYTES_73", "OP_PUSHBYTES_74", "OP_PUSHBYTES_75", // 0x48
+	"OP_PUSHDATA1", "OP_PUSHDATA2", "OP_PUSHDATA4", "OP_PUSHNUM_NEG1", // 0x4C
+	"OP_RESERVED", "OP_PUSHNUM_1", "OP_PUSHNUM_2", "OP_PUSHNUM_3", // 0x50
+	"OP_PUSHNUM_4", "OP_PUSHNUM_5", "OP_PUSHNUM_6", "OP_PUSHNUM_7", // 0x54
+	"OP_PUSHNUM_8", "OP_PUSHNUM_9", "OP_PUSHNUM_10", "OP_PUSHNUM_11", // 0x58
+	"OP_PUSHNUM_12", "OP_PUSHNUM_13", "OP_PUSHNUM_14", "OP_PUSHNUM_15", // 0x5C
+	"OP_PUSHNUM_16", "OP_NOP", "OP_VER", "OP_IF", // 0x60
+	"OP_NOTIF", "OP_VERIF", "OP_VERNOTIF", "OP_ELSE", // 0x64
+	"OP_ENDIF", "OP_VERIFY", "OP_RETURN", "OP_TOALTSTACK", // 0x68
+	"OP_FROMALTSTACK", "OP_2DROP", "OP_2DUP", "OP_3DUP", // 0x6C
+	"OP_2OVER", "OP_2ROT", "OP_2SWAP", "OP_IFDUP", // 0x70
+	"OP_DEPTH", "OP_DROP", "OP_DUP", "OP_NIP", // 0x74
+	"OP_OVER", "OP_PICK", "OP_ROLL", "OP_ROT", // 0x78
+	"OP_SWAP", "OP_TUCK", "OP_CAT", "OP_SUBSTR", // 0x7C
+	"OP_LEFT", "OP_RIGHT", "OP_SIZE", "OP_INVERT", // 0x80
+	"OP_AND", "OP_OR", "OP_XOR", "OP_EQUAL", // 0x84
+	"OP_EQUALVERIFY", "OP_RESERVED1", "OP_RESERVED2", "OP_1ADD", // 0x88
+	"OP_1SUB", "OP_2MUL", "OP_2DIV", "OP_NEGATE", // 0x8C
+	"OP_ABS", "OP_NOT", "OP_0NOTEQUAL", "OP_ADD", // 0x90
+	"OP_SUB", "OP_MUL", "OP_DIV", "OP_MOD", // 0x94
+	"OP_LSHIFT", "OP_RSHIFT", "OP_BOOLAND", "OP_BOOLOR", // 0x98
+	"OP_NUMEQUAL", "OP_NUMEQUALVERIFY", "OP_NUMNOTEQUAL", "OP_LESSTHAN", // 0x9C
+	"OP_GREATERTHAN", "OP_LESSTHANOREQUAL", "OP_GREATERTHANOREQUAL", "OP_MIN", // 0xA0
+	"OP_MAX", "OP_WITHIN", "OP_RIPEMD160", "OP_SHA1", // 0xA4
+	"OP_SHA256", "OP_HASH160", "OP_HASH256", "OP_CODESEPARATOR", // 0xA8
+	"OP_CHECKSIG", "OP_CHECKSIGVERIFY", "OP_CHECKMULTISIG", "OP_CHECKMULTISIGVERIFY", // 0xAC
+	"OP_NOP1", "OP_CLTV", "OP_CSV", "OP_NOP4", // 0xB0
+	"OP_NOP5", "OP_NOP6", "OP_NOP7", "OP_NOP8", // 0xB4
+	"OP_NOP9", "OP_NOP10", "OP_CHECKSIGADD", "OP_RETURN_187", // 0xB8
+	"OP_RETURN_188", "OP_RETURN_189", "OP_RETURN_190", "OP_RETURN_191", // 0xBC
+	"OP_RETURN_192", "OP_RETURN_193", "OP_RETURN_194", "OP_RETURN_195", // 0xC0
+	"OP_RETURN_196", "OP_RETURN_197", "OP_RETURN_198", "OP_RETURN_199", // 0xC4
+	"OP_RETURN_200", "OP_RETURN_201", "OP_RETURN_202", "OP_RETURN_203", // 0xC8
+	"OP_RETURN_204", "OP_RETURN_205", "OP_RETURN_206", "OP_RETURN_207", // 0xCC
+	"OP_RETURN_208", "OP_RETURN_209", "OP_RETURN_210", "OP_RETURN_211", // 0xD0
+	"OP_RETURN_212", "OP_RETURN_213", "OP_RETURN_214", "OP_RETURN_215", // 0xD4
+	"OP_RETURN_216", "OP_RETURN_217", "OP_RETURN_218", "OP_RETURN_219", // 0xD8
+	"OP_RETURN_220", "OP_RETURN_221", "OP_RETURN_222", "OP_RETURN_223", // 0xDC
+	"OP_RETURN_224", "OP_RETURN_225", "OP_RETURN_226", "OP_RETURN_227", // 0xE0
+	"OP_RETURN_228", "OP_RETURN_229", "OP_RETURN_230", "OP_RETURN_231", // 0xE4
+	"OP_RETURN_232", "OP_RETURN_233", "OP_RETURN_234", "OP_RETURN_235", // 0xE8
+	"OP_RETURN_236", "OP_RETURN_237", "OP_RETURN_238", "OP_RETURN_239", // 0xEC
+	"OP_RETURN_240", "OP_RETURN_241", "OP_RETURN_242", "OP_RETURN_243", // 0xF0
+	"OP_RETURN_244", "OP_RETURN_245", "OP_RETURN_246", "OP_RETURN_247", // 0xF4
+	"OP_RETURN_248", "OP_RETURN_249", "OP_RETURN_250", "OP_RETURN_251", // 0xF8
+	"OP_RETURN_252", "OP_RETURN_253", "OP_RETURN_254", "OP_INVALIDOPCODE", // 0xFC
+}
+
+// esplora_script_asm appends script's disassembly to b.
+esplora_script_asm :: proc(b: ^strings.Builder, script: []byte) {
 	i := 0
 	first := true
 	for i < len(script) {
-		if !first {strings.write_byte(b, ' ')}
-		first = false
 		op := script[i]
 		i += 1
-		switch {
-		case op >= 1 && op <= 75:
-			n := int(op)
-			if i + n > len(script) {
-				strings.write_string(b, "OP_INVALID")
-				return
-			}
-			fmt.sbprintf(b, "OP_PUSHBYTES_%d ", n)
-			e_hex_pub(b, script[i:i + n])
-			i += n
-		case op == 0x4C || op == 0x4D || op == 0x4E:
+		n := 0
+		switch op {
+		case 0x01 ..= 0x4B:
+			n = int(op)
+		case 0x4C, 0x4D, 0x4E:
 			nlen := 1 if op == 0x4C else 2 if op == 0x4D else 4
 			if i + nlen > len(script) {
-				strings.write_string(b, "OP_INVALID")
+				// Cut short inside the length: the marker stands where
+				// the opcode would, with nothing before it.
+				strings.write_string(b, "<unexpected end>")
 				return
 			}
-			n := 0
 			for k in 0 ..< nlen {
 				n |= int(script[i + k]) << uint(8 * k)
 			}
 			i += nlen
-			if i + n > len(script) || n < 0 {
-				strings.write_string(b, "OP_INVALID")
+		}
+		if !first {
+			strings.write_byte(b, ' ')
+		}
+		first = false
+		strings.write_string(b, OPCODE_NAMES[op])
+		if n > 0 {
+			strings.write_byte(b, ' ')
+			if n > len(script) - i {
+				strings.write_string(b, "<push past end>")
 				return
 			}
-			fmt.sbprintf(b, "OP_PUSHDATA%d %d ", nlen, n)
 			e_hex_pub(b, script[i:i + n])
 			i += n
-		case:
-			strings.write_string(b, ea_opcode_name(op))
 		}
 	}
-}
-
-@(private = "file")
-ea_opcode_name :: proc(op: byte) -> string {
-	switch op {
-	case 0x00:
-		return "OP_0"
-	case 0x4F:
-		return "OP_PUSHNUM_NEG1"
-	case 0x51 ..= 0x60:
-		@(static, rodata)
-		NUMS := [?]string {
-			"OP_PUSHNUM_1", "OP_PUSHNUM_2", "OP_PUSHNUM_3", "OP_PUSHNUM_4",
-			"OP_PUSHNUM_5", "OP_PUSHNUM_6", "OP_PUSHNUM_7", "OP_PUSHNUM_8",
-			"OP_PUSHNUM_9", "OP_PUSHNUM_10", "OP_PUSHNUM_11", "OP_PUSHNUM_12",
-			"OP_PUSHNUM_13", "OP_PUSHNUM_14", "OP_PUSHNUM_15", "OP_PUSHNUM_16",
-		}
-		return NUMS[op - 0x51]
-	case 0x61:
-		return "OP_NOP"
-	case 0x63:
-		return "OP_IF"
-	case 0x64:
-		return "OP_NOTIF"
-	case 0x67:
-		return "OP_ELSE"
-	case 0x68:
-		return "OP_ENDIF"
-	case 0x69:
-		return "OP_VERIFY"
-	case 0x6A:
-		return "OP_RETURN"
-	case 0x76:
-		return "OP_DUP"
-	case 0x7C:
-		return "OP_SWAP"
-	case 0x82:
-		return "OP_SIZE"
-	case 0x87:
-		return "OP_EQUAL"
-	case 0x88:
-		return "OP_EQUALVERIFY"
-	case 0x93:
-		return "OP_ADD"
-	case 0xA6:
-		return "OP_RIPEMD160"
-	case 0xA8:
-		return "OP_SHA256"
-	case 0xA9:
-		return "OP_HASH160"
-	case 0xAA:
-		return "OP_HASH256"
-	case 0xAC:
-		return "OP_CHECKSIG"
-	case 0xAD:
-		return "OP_CHECKSIGVERIFY"
-	case 0xAE:
-		return "OP_CHECKMULTISIG"
-	case 0xAF:
-		return "OP_CHECKMULTISIGVERIFY"
-	case 0xB1:
-		return "OP_CLTV"
-	case 0xB2:
-		return "OP_CSV"
-	case 0xBA:
-		return "OP_CHECKSIGADD"
-	}
-	return "OP_UNKNOWN"
 }
