@@ -2557,6 +2557,35 @@ e_shard_post :: proc(sh: ^E_Shard, msg: E_Shard_Msg) {
 }
 
 @(private = "file")
+// An event loop with nothing pending does not wait: `nbio.tick` returns at
+// once, whatever timeout it was given. An I/O thread with no connections
+// has nothing pending, so without this its loop turns as fast as it can
+// and holds a whole core. One long timer, armed again each time it fires,
+// keeps something pending; the tick then sleeps for its timeout, or until
+// another thread wakes the loop.
+@(thread_local)
+loop_keepalive_op: ^nbio.Operation
+
+LOOP_KEEPALIVE :: time.Hour
+
+loop_keepalive_start :: proc() {
+	if loop_keepalive_op == nil {
+		loop_keepalive_op = nbio.timeout(LOOP_KEEPALIVE, loop_keepalive_fired)
+	}
+}
+
+loop_keepalive_stop :: proc() {
+	if loop_keepalive_op != nil {
+		nbio.remove(loop_keepalive_op)
+		loop_keepalive_op = nil
+	}
+}
+
+@(private = "file")
+loop_keepalive_fired :: proc(_: ^nbio.Operation) {
+	loop_keepalive_op = nbio.timeout(LOOP_KEEPALIVE, loop_keepalive_fired)
+}
+
 e_shard_main :: proc(t: ^thread.Thread) {
 	sh := (^E_Shard)(t.data)
 	srv := &sh.srv
@@ -2574,6 +2603,7 @@ e_shard_main :: proc(t: ^thread.Thread) {
 	context.temp_allocator = runtime.default_temp_allocator(&temp_data)
 	sync.sema_post(&sh.ready)
 
+	loop_keepalive_start()
 	msgs := make([dynamic]E_Shard_Msg, srv.allocator)
 	defer delete(msgs)
 	for !sync.atomic_load(&sh.stop) {
@@ -2588,6 +2618,7 @@ e_shard_main :: proc(t: ^thread.Thread) {
 	for _ in 0 ..< 5 {
 		nbio.tick(20 * time.Millisecond)
 	}
+	loop_keepalive_stop()
 	electrum_server_destroy(srv)
 }
 

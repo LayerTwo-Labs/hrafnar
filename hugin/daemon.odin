@@ -628,6 +628,8 @@ daemon_run :: proc(
 			pool.fault_injection = cfg.debug_fault_injection
 			pool.inline = true
 			es.loop = nbio.current_thread_event_loop()
+			// So this loop's tick still sleeps if no listener came up.
+			loop_keepalive_start()
 			electrum_shards_start(&es, cfg.io_threads - 1, &slot)
 			log.infof("hrafnar: %d query workers, %d I/O threads", cfg.query_workers, len(es.shards) + 1)
 			if cfg.electrum {
@@ -670,6 +672,7 @@ daemon_run :: proc(
 		if es.pool != nil {
 			free(es.pool)
 		}
+		loop_keepalive_stop()
 		electrum_server_destroy(&es)
 	}
 
