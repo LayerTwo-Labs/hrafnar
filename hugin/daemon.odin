@@ -372,6 +372,17 @@ daemon_run :: proc(
 	}
 	poll_seconds := max(poll_seconds, 1)
 
+	// The caller's version/banner may be temp-allocated. Copy them before
+	// anything else runs: the initial build and the startup catch-up both
+	// reset temp, and so does every cycle of the serve loop.
+	version_owned, _ := clone_string(version, context.allocator)
+	defer delete(version_owned)
+	banner_owned, _ := clone_string(
+		cfg.electrum_banner if cfg.electrum_banner != "" else version_owned,
+		context.allocator,
+	)
+	defer delete(banner_owned)
+
 	// First log line within milliseconds of start: the operator must never
 	// wonder whether the process is alive.
 	// Before anything opens a file. An index has at least one run per
@@ -574,15 +585,6 @@ daemon_run :: proc(
 	es_active := false
 	nbio_acquired := false
 	serve_nbio := cfg.electrum || cfg.esplora
-	// The caller's version/banner may be temp-allocated; the serve loop
-	// resets temp every cycle, so the ctx needs stable copies.
-	version_owned, _ := clone_string(version, context.allocator)
-	defer delete(version_owned)
-	banner_owned, _ := clone_string(
-		cfg.electrum_banner if cfg.electrum_banner != "" else version,
-		context.allocator,
-	)
-	defer delete(banner_owned)
 	if serve_nbio {
 		if aerr := nbio.acquire_thread_event_loop(); aerr != nil {
 			log.errorf("hrafnar: electrum/esplora disabled: cannot init event loop: %v", aerr)
