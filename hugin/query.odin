@@ -501,6 +501,9 @@ query_history_resolved :: proc(
 	// throws the spending rows away, and resolving a txid costs a block
 	// read wherever the cache misses.
 	funding_only := false,
+	// With funding_only on an exact index: how many of the rows thrown
+	// away spent an output of each amount (see query_utxos).
+	spends_by_amount: ^map[u64]int = nil,
 ) -> (
 	out: []Resolved_History_Entry,
 	err: Error,
@@ -528,6 +531,8 @@ query_history_resolved :: proc(
 			if e.direction == DIRECTION_FUNDING {
 				entries[n] = e
 				n += 1
+			} else if spends_by_amount != nil {
+				spends_by_amount[e.amount] += 1
 			}
 		}
 		entries = entries[:n]
@@ -725,21 +730,80 @@ query_utxos :: proc(
 	utxos: []Utxo,
 	err: Error,
 ) {
-	resolved := query_history_resolved(idx, sh, 0, -1, context.temp_allocator, funding_only = true) or_return
+	return query_utxos_impl(idx, sh, allocator, true)
+}
+
+// query_utxos_by_lookup is query_utxos with every output looked up in the
+// spends keyspace, whatever the history says. The tests hold the two
+// against each other.
+query_utxos_by_lookup :: proc(
+	idx: ^Index,
+	sh: [32]u8,
+	allocator := context.allocator,
+) -> (
+	utxos: []Utxo,
+	err: Error,
+) {
+	return query_utxos_impl(idx, sh, allocator, false)
+}
+
+// Spends-keyspace lookups query_utxos has made on this thread. For tests.
+@(thread_local)
+utxo_spend_lookups: u64
+
+@(private = "file")
+query_utxos_impl :: proc(
+	idx: ^Index,
+	sh: [32]u8,
+	allocator: runtime.Allocator,
+	infer: bool,
+) -> (
+	utxos: []Utxo,
+	err: Error,
+) {
+	// An input that spends one of this script's outputs writes two rows in
+	// the same step: the spend row in the spends keyspace, and a spend row
+	// in this script's own history carrying the amount of the output it
+	// spent. An outpoint is spent at most once, so the history's spend
+	// rows of one amount pair off with distinct funding rows of that
+	// amount, and two cases are decided without looking anything up:
+	//
+	//   no spend row of an amount          every output of it is unspent
+	//   as many spend rows as funding rows every output of it is spent
+	//
+	// Anything between is looked up as before — one seek into the spends
+	// keyspace per output, each landing somewhere else in it, which is
+	// what a first listing of a busy address used to spend seconds on for
+	// every output it had ever received. More spend rows than funding
+	// rows cannot happen; it is looked up too rather than trusted.
+	//
+	// A compact index's rows carry no amount, and it has its own answer
+	// below.
+	spends: map[u64]int
+	spends.allocator = context.temp_allocator
+	counting := infer && !idx.compact
+	resolved := query_history_resolved(
+		idx,
+		sh,
+		0,
+		-1,
+		context.temp_allocator,
+		funding_only = true,
+		spends_by_amount = counting ? &spends : nil,
+	) or_return
 
 	out := make([dynamic]Utxo, allocator)
 	defer if err != nil {delete(out)}
 
-	// An input that spends one of this script's outputs writes two rows in
-	// the same step: the spend row looked up below, and a spend row in
-	// this script's own history. So a history without a single spend row
-	// has no spent outputs, and the lookups — one per output, each a seek
-	// into the spends keyspace — can be skipped altogether. Addresses that
-	// only ever receive are exactly the ones with long lists here.
-	none_spent := false
-	if !idx.compact {
-		sm := addr_summary(idx, sh) or_return
-		none_spent = sm.spent_count == 0
+	// Funding rows of each amount some spend row names.
+	funded: map[u64]int
+	funded.allocator = context.temp_allocator
+	if counting && len(spends) > 0 {
+		for &r in resolved {
+			if r.entry.amount in spends {
+				funded[r.entry.amount] += 1
+			}
+		}
 	}
 
 	// A compact index knows which of the script's outputs the main body
@@ -768,7 +832,21 @@ query_utxos :: proc(
 					continue
 				}
 			}
-		} else if !none_spent {
+		} else {
+			if counting {
+				n_spent := spends[r.entry.amount]
+				if n_spent == 0 {
+					append(
+						&out,
+						Utxo{txid = r.txid, vout = r.entry.io_index, height = r.entry.height, amount = r.entry.amount},
+					)
+					continue
+				}
+				if n_spent == funded[r.entry.amount] {
+					continue
+				}
+			}
+			utxo_spend_lookups += 1
 			copy(key[0:32], r.txid[:])
 			put_u32be(key[32:], r.entry.io_index)
 			_, spent := spends_lookup(idx, key) or_return

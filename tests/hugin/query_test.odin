@@ -605,3 +605,116 @@ test_txid_cache_excludes_tier_blocks :: proc(t: ^testing.T) {
 		testing.expect(t, hugin.txid_cacheable(idx, lowest - 1), "main-body blocks stay cacheable")
 	}
 }
+
+// The unspent-output listing decides from the history alone wherever the
+// history can: an amount no spend row names is unspent, an amount with as
+// many spend rows as funding rows is spent. Only the amounts between are
+// looked up. Held against the listing that looks every output up, with
+// the spends in the recent tier and again once they have aged out of it.
+@(test)
+test_utxos_skip_lookups_the_history_already_answers :: proc(t: ^testing.T) {
+	w: Catchup_World
+	world_init(t, &w, 3)
+	defer world_destroy(&w)
+	COIN :: u64(100_000_000)
+	sa, sg: [22]byte
+	script_a := bb_script(0x61, sa[:])
+	script_g := bb_script(0x62, sg[:])
+	sh_a := hugin.scripthash(script_a)
+
+	// One transaction paying A eight outputs: three of 5, two of 7, one
+	// of 9, two of 11.
+	cb, cb_id := bb_tx(
+		nil,
+		{
+			{5 * COIN, script_a},
+			{5 * COIN, script_a},
+			{5 * COIN, script_a},
+			{7 * COIN, script_a},
+			{7 * COIN, script_a},
+			{9 * COIN, script_a},
+			{11 * COIN, script_a},
+			{11 * COIN, script_a},
+		},
+		1,
+	)
+	append(&w.tx_raws, cb)
+	blk, prev := bb_block({}, {cb}, 1)
+	append(&w.blocks, blk)
+	tag := u32(1)
+	for _ in 0 ..< 5 {
+		tag += 1
+		prev, _ = world_coinbase(t, &w, prev, script_g, tag)
+	}
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.build_index(w.cfg), nil)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+
+	check :: proc(t: ^testing.T, w: ^Catchup_World, sh: [32]u8, want_utxos: int, want_lookups: u64, what: string) {
+		idx, oerr := hugin.index_open(w.cfg)
+		testing.expect_value(t, oerr, nil)
+		if oerr != nil {return}
+		defer hugin.index_close(idx)
+
+		before := hugin.utxo_spend_lookups
+		got, gerr := hugin.query_utxos(idx, sh)
+		lookups := hugin.utxo_spend_lookups - before
+		defer delete(got)
+		before = hugin.utxo_spend_lookups
+		ref, rerr := hugin.query_utxos_by_lookup(idx, sh)
+		ref_lookups := hugin.utxo_spend_lookups - before
+		defer delete(ref)
+
+		testing.expectf(t, gerr == nil && rerr == nil, "%s: errors %v / %v", what, gerr, rerr)
+		testing.expectf(t, len(got) == want_utxos, "%s: %d unspent outputs, want %d", what, len(got), want_utxos)
+		testing.expectf(t, len(got) == len(ref), "%s: %d unspent outputs, %d by lookup", what, len(got), len(ref))
+		if len(got) == len(ref) {
+			for u, i in got {
+				testing.expectf(t, u == ref[i], "%s: output %d is %v, by lookup %v", what, i, u, ref[i])
+			}
+		}
+		testing.expectf(t, lookups == want_lookups, "%s: %d lookups, want %d", what, lookups, want_lookups)
+		testing.expectf(t, ref_lookups == 8, "%s: the reference made %d lookups, want 8", what, ref_lookups)
+		bal, berr := hugin.query_balance(idx, sh)
+		sum := i64(0)
+		for u in got {sum += i64(u.amount)}
+		testing.expectf(t, berr == nil && sum == bal, "%s: unspent outputs sum to %d, balance is %d (err %v)", what, sum, bal, berr)
+	}
+
+	check(t, &w, sh_a, 8, 0, "nothing spent")
+
+	// Spend one of the three 5s (the middle one) and both 7s. The 5s are
+	// now undecided — three lookups; the 7s are all spent and the 9 and
+	// 11s untouched — none.
+	tag += 1
+	cb2, _ := bb_tx(nil, {{50 * COIN, script_g}}, tag)
+	append(&w.tx_raws, cb2)
+	spend, _ := bb_tx({{prev = {cb_id, 1}}, {prev = {cb_id, 3}}, {prev = {cb_id, 4}}}, {{18 * COIN, script_g}})
+	append(&w.tx_raws, spend)
+	blk2, h2 := bb_block(prev, {cb2, spend}, tag)
+	append(&w.blocks, blk2)
+	prev = h2
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	check(t, &w, sh_a, 5, 3, "spends in the recent tier")
+
+	for _ in 0 ..< 8 {
+		tag += 1
+		prev, _ = world_coinbase(t, &w, prev, script_g, tag)
+	}
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	check(t, &w, sh_a, 5, 3, "spends in the main body")
+
+	// The last 5s go: every amount is decided again.
+	tag += 1
+	cb3, _ := bb_tx(nil, {{50 * COIN, script_g}}, tag)
+	append(&w.tx_raws, cb3)
+	spend2, _ := bb_tx({{prev = {cb_id, 0}}, {prev = {cb_id, 2}}}, {{10 * COIN, script_g}})
+	append(&w.tx_raws, spend2)
+	blk3, _ := bb_block(prev, {cb3, spend2}, tag)
+	append(&w.blocks, blk3)
+	world_flush(t, &w)
+	testing.expect_value(t, hugin.catchup_run(w.cfg), nil)
+	check(t, &w, sh_a, 3, 0, "every 5 and 7 spent")
+}
